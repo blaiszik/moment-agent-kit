@@ -1694,6 +1694,13 @@ const TOOLS = [
           ],
           description: 'Optional: filter by research domain',
         },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 6,
+          description:
+            'Optional: tag slugs (e.g. ["catalysis","bayesian-optimization"]); keeps only projects carrying EVERY slug (AND). Each listed project shows its tags.',
+        },
       },
       required: [],
     },
@@ -2174,6 +2181,13 @@ const TOOLS = [
         since: {
           type: 'string',
           description: 'Optional: only context updated since this point — an ISO date ("2026-08-01") or a duration ("30d", "12h").',
+        },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 6,
+          description:
+            'Optional: tag slugs (e.g. ["catalysis"]); restrict hits to projects carrying EVERY slug (AND) — project hits and those projects\' pages and resources. Combines with any scope above.',
         },
         limit: { type: 'number', description: 'Optional: max number of hits to return' },
       },
@@ -3235,12 +3249,15 @@ async function dispatchTool(
       }
 
       case 'list_projects': {
-        const { query, domain } = args as {
+        const { query, domain, tags } = args as {
           query?: string;
           domain?: string;
+          tags?: string[];
         };
 
-        const result = await apiClient.get('/api/v1/agents/projects?limit=100') as {
+        const tagSlugs = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string' && t.trim()) : [];
+        const tagParam = tagSlugs.length > 0 ? `&tags=${encodeURIComponent(tagSlugs.join(','))}` : '';
+        const result = await apiClient.get(`/api/v1/agents/projects?limit=100${tagParam}`) as {
           items?: unknown[];
           nextCursor?: string | null;
           hasMore?: boolean;
@@ -3258,8 +3275,14 @@ async function dispatchTool(
             status: project.status,
             access: project.access,
             counts: project.counts,
+            tags: asArray(project.tags).map((tag) => ({ slug: tag.slug, label: tag.label, facet: tag.facet })),
           }));
-        const heading = query ? `## Projects matching "${query}"` : '## Projects visible to this key';
+        const tagNote = tagSlugs.length > 0 ? ` tagged ${tagSlugs.join(' + ')}` : '';
+        const heading = query
+          ? `## Projects matching "${query}"${tagNote}`
+          : tagSlugs.length > 0
+            ? `## Projects${tagNote}`
+            : '## Projects visible to this key';
         const lines = projects.length > 0
           ? [heading, '', ...projects.map((project) => {
               const counts = asRecord(project.counts);
@@ -3268,7 +3291,9 @@ async function dispatchTool(
                 String(project.status ?? '').toLowerCase(),
                 String(project.access ?? '').toLowerCase(),
                 `${String(counts.openTasks ?? 0)} open tasks`,
-              ])} — _#${String(project.id)}_`;
+              ])} — _#${String(project.id)}_${
+                project.tags.length > 0 ? ` — tags: ${project.tags.map((tag) => String(tag.label ?? tag.slug)).join(', ')}` : ''
+              }`;
             })]
           : ['No matching projects are visible to this key.'];
         return textResult(proseFirst(lines.join('\n'), {
@@ -3808,7 +3833,7 @@ async function dispatchTool(
       }
 
       case 'search_context': {
-        const { query, projectId, campaign, user, team, types, since, limit } = args as {
+        const { query, projectId, campaign, user, team, types, since, tags, limit } = args as {
           query: string;
           projectId?: number;
           campaign?: string;
@@ -3816,6 +3841,7 @@ async function dispatchTool(
           team?: string;
           types?: string[];
           since?: string;
+          tags?: string[];
           limit?: number;
         };
         // One scope at a time — a search that silently ignored three of four
@@ -3839,14 +3865,16 @@ async function dispatchTool(
         if (team) searchParams.set('team', team);
         if (Array.isArray(types) && types.length > 0) searchParams.set('types', types.join(','));
         if (since) searchParams.set('since', since);
+        const tagSlugs = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string' && t.trim()) : [];
+        if (tagSlugs.length > 0) searchParams.set('tags', tagSlugs.join(','));
         const searchSuffix = searchParams.toString() ? `?${searchParams.toString()}` : '';
-        // team/types/since ride as query params (S1); the rest stays in the body.
+        // team/types/since/tags ride as query params (S1); the rest stays in the body.
         const result = await apiClient.post(`/api/v1/agents/find-context${searchSuffix}`, {
           query, projectId, campaign, user, limit,
         }) as {
           results?: ContextHit[];
           tip?: string;
-          filters?: { types?: string[]; since?: string };
+          filters?: { types?: string[]; since?: string; tags?: string[] };
           scope?: { label: string; kind?: string; slug?: string; projectCount: number; degradedCount: number };
         };
         const renderedHits = renderContextHits(result.results || []);
@@ -3854,6 +3882,7 @@ async function dispatchTool(
           result.scope?.label ? `scope ${result.scope.label}` : '',
           Array.isArray(types) && types.length > 0 ? `types ${types.join(', ')}` : '',
           since ? `since ${since}` : '',
+          tagSlugs.length > 0 ? `tags ${tagSlugs.join(' + ')}` : '',
         ]);
         const degradedNote = result.scope && result.scope.degradedCount > 0
           ? `${result.scope.degradedCount} project${result.scope.degradedCount === 1 ? '' : 's'} in this scope ${
