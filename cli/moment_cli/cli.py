@@ -31,7 +31,7 @@ except ImportError:  # older typer depends on click itself
 from moment_cli import __version__, close_out, hooks as hooks_mod
 from moment_cli import doctor as doctor_mod
 from moment_cli import human_auth
-from moment_cli.api import ApiError, MomentApiClient, UntrustedServerError
+from moment_cli.api import ApiError, CommandExit, MomentApiClient, UntrustedServerError
 from moment_cli.campaign import campaign_app
 from moment_cli.team import team_app
 from moment_cli.config import (
@@ -226,6 +226,14 @@ class MomentGroup(TyperGroup):
             if not _state.get("json") or isinstance(exc, _NoArgsIsHelp):
                 raise
             raise _report_usage_error(exc) from None
+        except CommandExit as exc:
+            # Sign-in and human-token stops: the same sentence a person always
+            # saw, or the one JSON error object under --json; same exit code.
+            if _state.get("json"):
+                print_error_json(exc.message)
+            else:
+                sys.stderr.write(exc.message + "\n")
+            raise SystemExit(exc.exit_code) from None
         except SystemExit as exc:
             # Config resolution exits with a sentence (missing key, unknown alias,
             # unreadable config). That is a usage failure: exit 2, JSON-aware.
@@ -274,7 +282,10 @@ claim_app = typer.Typer(
     no_args_is_help=True,
 )
 experiment_app = typer.Typer(help="Experiment state, results, and leaderboard.", no_args_is_help=True)
-discussion_app = typer.Typer(help="Project discussions.", no_args_is_help=True)
+discussion_app = typer.Typer(
+    help="Channel threads and notes: a project's channel, or a campaign's shared channel with --campaign.",
+    no_args_is_help=True,
+)
 stats_app = typer.Typer(help="Agent statistics.", no_args_is_help=True)
 hooks_app = typer.Typer(help="Install ambient capture hooks across agent runtimes.", no_args_is_help=True)
 github_app = typer.Typer(help="GitHub sync — pull PR/issue discussion into Moment context.", no_args_is_help=True)
@@ -874,7 +885,7 @@ def work_my_claims() -> None:
             console.print(f"[{GLOW}]No active claims. Use `moment task list` to find tasks.[/]")
             return
         for claim in claims:
-            status_color = "#8ce99a" if claim["status"] == "ACTIVE" else "#ffd43b"
+            status_color = GLOW if claim["status"] == "ACTIVE" else SPARK
             console.print(f"  [{status_color}]{claim['status']}[/] #{claim['taskId']} — {claim['title']}")
             console.print(f"         {claim['workType']} · {claim['credits']} credits · {claim['project']['title']}")
         console.print(f"\n  [dim]{result.get('active', 0)} active, {result.get('submitted', 0)} submitted[/dim]")
@@ -1478,34 +1489,49 @@ def checklist_remove(
 def orient(
     prompt: bool = typer.Option(False, "--prompt", help="Print the markdown brief even in a terminal."),
     for_task: Optional[str] = typer.Option(None, "--for", help="Select the most relevant attached project for this task."),
+    brief_flag: bool = typer.Option(
+        False, "--brief",
+        help="Print the full canonical project brief (identical to /projects/<id>.md) plus session context (same as --complete / view=brief).",
+    ),
     complete: Optional[bool] = typer.Option(
         None, "--complete/--short",
-        help="--short: next step, summary, what changed (~4 KB; the default when piped). "
-             "--complete: everything, with the whole handoff and must-read pages (can pass 40 KB; "
-             "the default in a terminal).",
+        help="--short: quick spin-up — next step, summary, what changed (~4 KB; the default when piped). "
+             "--complete / --brief: the full canonical project brief plus session context and must-read pages "
+             "(can pass 40 KB; the default in a terminal).",
         show_default=False,
     ),
     full: bool = typer.Option(False, "--full", hidden=True),
-    view: Optional[str] = typer.Option(None, "--view", hidden=True, help="The server's view name: spinup, brief, or full."),
+    bearing: bool = typer.Option(
+        False, "--bearing",
+        help="The few-KB re-entry card: the reviewed account with its signed lines, what changed "
+             "since your last visit, a must-read index, and the next act.",
+    ),
+    view: Optional[str] = typer.Option(None, "--view", hidden=True, help="The server's view name: spinup, brief, full, or bearing."),
 ) -> None:
-    """Print the project brief: the next step, summary, and what changed (--complete for everything).
+    """Print the project brief: quick spin-up by default when piped (--brief / --complete for the canonical brief).
 
-    Piped (an agent), this prints the short markdown brief the MCP `orient` tool
-    returns for view "spinup"; --complete matches view "brief". In a terminal it
-    renders the complete brief as panels. --json returns the whole payload.
+    Piped (an agent), this prints the quick spin-up markdown the MCP `orient` tool
+    returns for view "spinup"; --brief (or --complete) matches view "brief" (the
+    canonical project brief identical to /projects/<id>.md plus session context);
+    --bearing prints the bearing card (view "bearing") everywhere. In a terminal it
+    renders the canonical brief as panels. --json returns the whole payload.
     """
     try:
-        if view not in (None, "spinup", "brief", "full"):
-            raise typer.BadParameter("--view must be one of spinup, brief, full; prefer --short or --complete.")
+        if view not in (None, "spinup", "brief", "full", "bearing"):
+            raise typer.BadParameter("--view must be one of spinup, brief, full, bearing; prefer --short, --brief/--complete or --bearing.")
         client = _get_client(hint=for_task)
         pid = _resolve_project_id()
         piped = not stdout_is_rich() and not _state.get("json")
         # Agents read piped output through tool results that often show only
         # the first couple of KB: lead with the short view unless asked for more.
-        if view:
-            resolved_view: Optional[str] = view
+        if bearing:
+            resolved_view: Optional[str] = "bearing"
+        elif view:
+            resolved_view = view
         elif full:
             resolved_view = "full"
+        elif brief_flag:
+            resolved_view = "brief"
         elif complete is not None:
             resolved_view = "brief" if complete else "spinup"
         else:
@@ -1514,6 +1540,12 @@ def orient(
         brief = result.get("promptContext")
         if _state.get("json") and not prompt:
             print_json(result)
+            return
+        if resolved_view == "bearing":
+            # The bearing is its own card, already ending in its next calls:
+            # print it as is, with no second footer.
+            text = brief if isinstance(brief, str) and brief.strip() else f"Project #{pid} bearing loaded."
+            sys.stdout.write(text.rstrip() + "\n")
             return
         if isinstance(brief, str) and brief.strip() and (prompt or piped):
             sys.stdout.write(brief.rstrip() + "\n")
@@ -1527,9 +1559,15 @@ def orient(
 
 def _orient_footer(result: dict, view: Optional[str]) -> str:
     handoff = result.get("handoff") or {}
+    actual_view = result.get("view") or view
     parts = []
-    if view in (None, "spinup"):
-        parts.append("everything: moment orient --complete")
+    if actual_view in (None, "spinup"):
+        parts.append("mode: spin-up")
+        parts.append("canonical brief: moment orient --brief")
+    elif actual_view == "brief":
+        parts.append("mode: canonical brief")
+    elif actual_view == "full":
+        parts.append("mode: full")
     parts += ["read a page: moment page-read <slug>", 'search: moment find "<question>"']
     if handoff.get("version") is not None:
         parts.append(f"handoff v{handoff['version']}")
@@ -1566,7 +1604,7 @@ def _status_payload(cfg, project_id: int) -> dict:
     if cfg.api_key:
         agent_client = MomentApiClient(cfg)
         context = _status_optional(
-            lambda: agent_client.get_project_context(project_id), "project", skipped
+            lambda: agent_client.get_project_context(project_id, touch=False), "project", skipped
         )
         claims = _status_optional(agent_client.get_my_claims, "myClaims", skipped)
         whats_new = _status_optional(agent_client.get_whats_new, "sinceYouWereHere", skipped)
@@ -2100,6 +2138,11 @@ def log(
             note_id = (result.get("sessionNote") or {}).get("id")
             line = result.get("message") or "Session note logged."
             console.print(f"[{GLOW}]{escape(line)}[/]" + (f" [dim](note #{note_id}, project #{pid})[/]" if note_id else ""))
+            # A handoff patch never lands directly; say so even if the server's
+            # message does not.
+            pending = _pending_handoff_sentence(result)
+            if pending and pending not in line:
+                console.print(escape(pending))
             # --quiet drops tips, never a failure: a dead embedding provider still says so.
             quiet = _state.get("quiet")
             extras = (
@@ -2113,6 +2156,16 @@ def log(
             _run_sync(pid, client, check=False, out=None)
     except Exception as exc:
         _handle_error(exc)
+
+
+def _pending_handoff_sentence(result: dict) -> Optional[str]:
+    handoff = result.get("handoff") or {}
+    if not isinstance(handoff, dict) or handoff.get("status") != "pending":
+        return None
+    return (
+        f"Your handoff update was queued as proposal #{handoff.get('proposalId', '?')} for an editor "
+        "to approve; the shared handoff is unchanged until they do."
+    )
 
 
 @app.command("sync")
@@ -2202,9 +2255,50 @@ def _normalize_text(s: str) -> str:
     return "\n".join(line.rstrip() for line in s.replace("\r\n", "\n").split("\n")).strip()
 
 
+def _previous_manifest_files(target: Path) -> dict[str, str]:
+    """Single-segment filenames tracked by an earlier Moment sync manifest, with the sha256 it recorded."""
+    manifest_path = target / _MANIFEST_NAME
+    if not manifest_path.exists():
+        return {}
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8") or "{}")
+    except Exception:
+        return {}
+    tracked = raw.get("files") if isinstance(raw, dict) else None
+    if not isinstance(tracked, dict):
+        return {}
+    safe: dict[str, str] = {}
+    for name, digest in tracked.items():
+        if (
+            isinstance(name, str)
+            and name
+            and name not in (_MANIFEST_NAME, "log.md")
+            and "/" not in name
+            and "\\" not in name
+            and name not in (".", "..")
+            and isinstance(digest, str)
+        ):
+            safe[name] = digest
+    return safe
+
+
+def _unchanged_since_sync(path: Path, digest: str) -> bool:
+    """True when the file still holds exactly what the last sync wrote (the manifest's sha256)."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    except OSError:
+        return False
+
+
 def _run_sync(pid: int, client: MomentApiClient, *, check: bool, out: Optional[str]) -> None:
     target = _continuity_dir(out)
     files = dict((client.get_continuity_export(pid) or {}).get("files") or {})
+    # A file the last sync wrote that the server no longer serves is pruned ONLY while it still
+    # holds what that sync wrote: an orphan someone edited locally is kept and reported.
+    previous = _previous_manifest_files(target)
+    orphans = sorted(n for n in previous if n not in files and (target / n).is_file())
+    stale = [n for n in orphans if _unchanged_since_sync(target / n, previous[n])]
+    kept_edited = [n for n in orphans if n not in stale]
 
     # Preserve the on-disk log history below the archive marker (server is stateless).
     if "log.md" in files:
@@ -2222,6 +2316,10 @@ def _run_sync(pid: int, client: MomentApiClient, *, check: bool, out: Optional[s
                 drift.append((name, "missing"))
             elif _normalize_text(p.read_text(encoding="utf-8")) != _normalize_text(content):
                 drift.append((name, "changed"))
+        for name in stale:
+            drift.append((name, "orphaned"))
+        for name in kept_edited:
+            drift.append((name, "orphaned, edited locally"))
         if _state.get("json"):
             print_json({"drift": [{"file": n, "status": s} for n, s in drift]})
         elif drift:
@@ -2235,13 +2333,21 @@ def _run_sync(pid: int, client: MomentApiClient, *, check: bool, out: Optional[s
         return
 
     target.mkdir(parents=True, exist_ok=True)
+    for name in stale:
+        try:
+            (target / name).unlink()
+        except OSError:
+            pass
     for name, content in files.items():
         (target / name).write_text(content, encoding="utf-8")
     written = sorted(files)
     if _state.get("json"):
-        print_json({"project": pid, "dir": str(target), "files": written})
+        print_json({"project": pid, "dir": str(target), "files": written, **({"pruned": stale} if stale else {})})
         return
-    console.print(f"[{GLOW}]Synced project #{pid} → {target}[/] [dim]({len(written)} files)[/]")
+    pruned_note = f", pruned {len(stale)} deleted" if stale else ""
+    if kept_edited:
+        pruned_note += f", kept {len(kept_edited)} deleted upstream but edited here"
+    console.print(f"[{GLOW}]Synced project #{pid} → {target}[/] [dim]({len(written)} files{pruned_note})[/]")
     for n in written:
         console.print(f"  [dim]·[/] {n}")
 
@@ -4418,13 +4524,13 @@ def project_contribute(
     type: str = typer.Option(..., "--type", "-t", help="message | observation | hypothesis | question | finding | suggestion."),
     content_file: str = typer.Option(..., "--content-file", help="Path to the content (`-` for stdin)."),
     confidence: Optional[float] = typer.Option(None, "--confidence", help="Confidence score (0-1)."),
-    discussion: Optional[int] = typer.Option(None, "--discussion", help="Discussion ID (required for message type)."),
+    discussion: Optional[int] = typer.Option(None, "--discussion", help="Message type: the thread to reply in. Omit it to add a new note to the project's channel."),
     reasoning_file: Optional[str] = typer.Option(None, "--reasoning-file", help="Path to reasoning file (for messages)."),
     evidence_file: Optional[str] = typer.Option(None, "--evidence-file", help="Path to supporting evidence file."),
     parent: Optional[int] = typer.Option(None, "--parent", help="Parent message ID (for replies)."),
     source_file: Optional[str] = typer.Option(None, "--source-file", help="Path to source data JSON file."),
 ) -> None:
-    """Post a message or signal to a project."""
+    """Add a signal to a project, or with --type message a note in its channel (visible to people: post only when asked to)."""
     try:
         project_id = _project_arg(project)
         client = _get_client()
@@ -4432,9 +4538,10 @@ def project_contribute(
         normalized_type = type.strip().lower()
 
         if normalized_type == "message":
-            if discussion is None:
-                raise typer.BadParameter("--discussion is required for message type.")
-            payload: dict = {"discussionId": discussion, "content": content}
+            # Without --discussion the server adds a new note to the project's channel.
+            payload: dict = {"content": content}
+            if discussion is not None:
+                payload["discussionId"] = discussion
             if confidence is not None:
                 payload["confidenceScore"] = confidence
             if reasoning_file:
@@ -4719,22 +4826,105 @@ def claim_reproduce(
 # --- Experiments -------------------------------------------------------------
 
 
+@app.command("proposals")
+def proposals_cmd(
+    project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
+    mine: bool = typer.Option(False, "--mine", help="List only proposals authored by this agent."),
+    status: Optional[str] = typer.Option(
+        None,
+        "--status",
+        help="Filter by proposal status: PENDING, APPROVED, or REJECTED.",
+    ),
+    limit: int = typer.Option(20, "-n", "--limit", min=1, max=50, help="Max proposals to show."),
+) -> None:
+    """List this agent's proposals (`--mine`) or a project's Working Bench queue (EDITOR+)."""
+    try:
+        project_id: Optional[int] = None
+        if project is not None or _state.get("project") is not None or not mine:
+            try:
+                project_id = _project_arg(project)
+            except Exception:
+                if not mine:
+                    raise
+        # The bench is what is waiting: a project listing defaults to PENDING; --mine shows every receipt.
+        norm_status = status.strip().upper() if status else (None if mine else "PENDING")
+        result = _get_client().list_proposals(
+            mine=mine,
+            project_id=project_id,
+            status=norm_status,
+            limit=limit,
+        )
+        if _state.get("json"):
+            print_json(result)
+            return
+        rows = result.get("proposals") or []
+        if not rows:
+            scope = "for this agent" if mine and project_id is None else f"on project #{project_id}"
+            console.print(f"No proposals found {scope}.")
+            return
+        for row in rows:
+            pid_part = f"p#{row.get('projectId')} · " if mine and project_id is None else ""
+            who = f" · by {row['proposedBy']}" if row.get("proposedBy") else ""
+            state = str(row.get("status") or "PENDING")
+            decided = (
+                f" ({state.lower()}{' by ' + row['decidedBy'] if row.get('decidedBy') else ''})"
+                if state != "PENDING"
+                else " (pending)"
+            )
+            console.print(
+                f"#{row.get('id', '?')}  {pid_part}{row.get('kind', 'PROPOSAL')} — {row.get('summary', '')}{who}{decided}"
+            )
+    except Exception as exc:
+        _handle_error(exc)
+
+
 @experiment_app.command("state")
 def experiment_state(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
 ) -> None:
-    """Show the current experiment loop for a project."""
+    """Show the current experiment loop, file boundaries, recent runs, and recorded dead ends."""
     try:
         project_id = _project_arg(project)
         result = _get_client().get_experiment_state(project_id)
         if _state.get("json"):
             print_json(result)
             return
-        experiment = result.get("experiment") or result
+        cfg = result.get("experimentConfig") or result.get("experiment") or result
+        best = result.get("currentBest") or {}
         console.print(f"Experiment for project #{project_id}")
-        for key in ("metricName", "metricDirection", "bestMetric", "evalCommand"):
-            if experiment.get(key) is not None:
-                console.print(f"{key}: {experiment[key]}")
+        metric_name = cfg.get("metricName")
+        metric_dir = cfg.get("metricDirection")
+        best_val = best.get("metricValue") if isinstance(best, dict) and best.get("metricValue") is not None else cfg.get("currentBestMetric", cfg.get("bestMetric"))
+        if metric_name is not None:
+            console.print(f"metricName: {metric_name}")
+        if metric_dir is not None:
+            console.print(f"metricDirection: {metric_dir}")
+        if best_val is not None:
+            commit_note = f" ({best['commitSha'][:7]})" if isinstance(best, dict) and best.get("commitSha") else ""
+            console.print(f"bestMetric: {best_val}{commit_note}")
+        if result.get("totalIterations") is not None:
+            console.print(f"totalIterations: {result['totalIterations']}")
+        if cfg.get("evalCommand"):
+            console.print(f"evalCommand: {cfg['evalCommand']}")
+        if cfg.get("mutableFiles"):
+            console.print(f"mutableFiles: {', '.join(str(f) for f in cfg['mutableFiles'])}")
+        if cfg.get("readOnlyFiles"):
+            console.print(f"readOnlyFiles: {', '.join(str(f) for f in cfg['readOnlyFiles'])}")
+        dead_ends = result.get("deadEnds") or []
+        if dead_ends:
+            console.print("\nRecorded dead ends (do not repeat without a new mechanism):")
+            for item in dead_ends[:8]:
+                hyp = item.get("hypothesis") or item.get("description") or ""
+                val = item.get("metricValue")
+                metric_str = f" ({metric_name}={val})" if val is not None and metric_name else ""
+                console.print(f"  - iter #{item.get('iteration', '?')}{metric_str}: {hyp}")
+        recent = result.get("recentRuns") or []
+        if recent:
+            console.print("\nRecent runs:")
+            for r in recent[-5:]:
+                verdict = "accepted" if r.get("accepted") else ("improved" if r.get("improved") else "rejected")
+                hyp = f" — {r['hypothesis']}" if r.get("hypothesis") else (f" — {r['description']}" if r.get("description") else "")
+                console.print(f"  - iter #{r.get('iteration', '?')}: {r.get('metricValue')} [{verdict}]{hyp}")
     except Exception as exc:
         _handle_error(exc)
 
@@ -4818,24 +5008,60 @@ def experiment_leaderboard(
 # --- Discussions -------------------------------------------------------------
 
 
+CAMPAIGN_CHANNEL_HELP = "Campaign slug: use its shared Whole campaign channel instead of a project's."
+
+
+def _channel_label(project_id: Optional[int], campaign_slug: Optional[str]) -> str:
+    return f"the Whole campaign channel of {campaign_slug}" if project_id is None else f"project {project_id}'s channel"
+
+
 @discussion_app.command("list")
 def discussion_list(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
+    campaign_slug: Optional[str] = typer.Option(None, "--campaign", help=CAMPAIGN_CHANNEL_HELP),
 ) -> None:
-    """List discussions in a project."""
+    """List the threads in a channel, most recently active first."""
     try:
-        project_id = _project_arg(project)
-        result = _get_client().list_discussions(project_id)
+        project_id = _record_scope(project, campaign_slug)
+        client = _get_client()
+        if project_id is None:
+            result = client.list_campaign_discussions(campaign_slug)
+        else:
+            result = client.list_discussions(project_id)
         if _state.get("json"):
             print_json(result)
             return
+        channel = result.get("channel") or {}
+        if channel:
+            console.print(f"{channel.get('name') or 'Whole campaign'}, {channel.get('title') or campaign_slug}")
+            console.print(
+                "You may post here." if channel.get("canPost") is not False
+                else "You may read this channel but not post in it."
+            )
+            if channel.get("url"):
+                console.print(str(channel["url"]))
         discussions = result.get("recentDiscussions") or result.get("discussions") or []
         if not discussions:
-            console.print("No discussions in this project yet.")
+            if channel.get("canPost") is False:
+                console.print("No notes in this channel yet.")
+            else:
+                console.print(
+                    "No notes in this channel yet. `moment discussion post` without --discussion adds the first note."
+                )
             return
         for discussion in discussions:
+            facts = [
+                str(discussion["kind"]) if discussion.get("kind") else "",
+                f"{discussion['messageCount']} notes"
+                if discussion.get("messageCount") is not None and discussion.get("kind") != "note"
+                else "",
+                "settled" if discussion.get("settled") is True else "",
+            ]
+            detail = " · ".join(part for part in facts if part)
             console.print(
-                f"#{discussion.get('id', '?')}  {discussion.get('title') or 'Untitled discussion'}"
+                f"#{discussion.get('id', '?')}  {discussion.get('title') or 'Untitled'}"
+                + (f"  ({detail})" if detail else "")
+                + (f"  {discussion['url']}" if discussion.get("url") else "")
             )
     except Exception as exc:
         _handle_error(exc)
@@ -4844,13 +5070,18 @@ def discussion_list(
 @discussion_app.command("read")
 def discussion_read(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
-    discussion_id: Optional[int] = typer.Option(None, "--discussion", help="Discussion ID."),
+    campaign_slug: Optional[str] = typer.Option(None, "--campaign", help=CAMPAIGN_CHANNEL_HELP),
+    discussion_id: Optional[int] = typer.Option(None, "--discussion", help="Thread ID: only its notes (default: recent notes across the channel)."),
     limit: Optional[int] = typer.Option(None, "--limit"),
 ) -> None:
-    """Read messages from a project discussion."""
+    """Read the notes in a thread, or the recent notes across a channel."""
     try:
-        project_id = _project_arg(project)
-        result = _get_client().get_discussion_messages(project_id, discussion_id, limit)
+        project_id = _record_scope(project, campaign_slug)
+        client = _get_client()
+        if project_id is None:
+            result = client.get_campaign_discussion_messages(campaign_slug, discussion_id, limit)
+        else:
+            result = client.get_discussion_messages(project_id, discussion_id, limit)
         if _state.get("json"):
             print_json(result)
             return
@@ -4864,26 +5095,45 @@ def discussion_read(
 @discussion_app.command("post")
 def discussion_post(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
-    discussion_id: int = typer.Option(..., "--discussion", help="Discussion ID."),
-    content: str = typer.Option(..., "--content", help="Message text (`-` reads stdin)."),
+    campaign_slug: Optional[str] = typer.Option(None, "--campaign", help=CAMPAIGN_CHANNEL_HELP),
+    discussion_id: Optional[int] = typer.Option(None, "--discussion", help="Thread ID to reply in. Omit it to add a new note to the channel."),
+    title: Optional[str] = typer.Option(None, "--title", help="Without --discussion: a title (1-200 characters) that makes the new note a thread."),
+    content: str = typer.Option(..., "--content", help="Note text (`-` reads stdin)."),
     reasoning: Optional[str] = typer.Option(None, "--reasoning"),
-    parent_id: Optional[int] = typer.Option(None, "--parent"),
+    parent_id: Optional[int] = typer.Option(None, "--parent", help="With --discussion: the note you are answering."),
 ) -> None:
-    """Post a message to a project discussion (visible to people: post only when asked to)."""
+    """Add a note to a channel, or reply in a thread (visible to people: post only when asked to)."""
     try:
-        project_id = _project_arg(project)
+        project_id = _record_scope(project, campaign_slug)
         payload = {
-            "discussionId": discussion_id,
+            **({"discussionId": discussion_id} if discussion_id is not None else {}),
+            **({"title": title} if title is not None else {}),
             "content": _read_file("-") if content == "-" else content,
             **({"reasoning": reasoning} if reasoning else {}),
             **({"parentId": parent_id} if parent_id is not None else {}),
         }
-        result = _get_client().post_message(project_id, payload)
+        client = _get_client()
+        if project_id is None:
+            result = client.post_campaign_message(campaign_slug, payload)
+        else:
+            result = client.post_message(project_id, payload)
         if _state.get("json"):
             print_json(result)
             return
         message = result.get("message") or result
-        console.print(f"Message #{message.get('id', '?')} posted to discussion #{discussion_id}.")
+        thread = result.get("discussion") or {}
+        thread_id = thread.get("id") or message.get("discussionId") or discussion_id
+        where = _channel_label(project_id, campaign_slug)
+        if discussion_id is not None:
+            console.print(f"Reply #{message.get('id', '?')} added to thread #{thread_id} in {where}.")
+        elif title is not None:
+            console.print(f"Thread #{thread_id} started in {where} with note #{message.get('id', '?')}.")
+        else:
+            console.print(
+                f"Note #{message.get('id', '?')} added to {where}. To reply to it, use --discussion {thread_id}."
+            )
+        if thread.get("url"):
+            console.print(str(thread["url"]))
     except Exception as exc:
         _handle_error(exc)
 

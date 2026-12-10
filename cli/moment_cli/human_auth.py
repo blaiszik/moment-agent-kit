@@ -19,7 +19,7 @@ import time
 import webbrowser
 from typing import Optional
 
-from moment_cli.api import SIGN_IN_FIRST, ApiError, MomentApiClient, UntrustedServerError
+from moment_cli.api import SIGN_IN_FIRST, ApiError, CommandExit, MomentApiClient, UntrustedServerError
 from moment_cli.config import (
     api_origin,
     Config,
@@ -91,8 +91,7 @@ def run_device_login(
     try:
         start = client.device_start(label or default_label())
     except ApiError as exc:
-        sys.stderr.write(f"Could not start sign-in: {exc}\n")
-        raise SystemExit(1)
+        raise CommandExit(f"Could not start sign-in: {exc}", 1)
 
     device_code = start.get("deviceCode")
     user_code = start.get("userCode") or ""
@@ -106,8 +105,7 @@ def run_device_login(
     if verify_url.startswith("/"):
         verify_url = f"{config.api_url.rstrip('/')}{verify_url}"
     if not device_code:
-        sys.stderr.write("The server did not return a device code.\n")
-        raise SystemExit(1)
+        raise CommandExit("The server did not return a device code.", 1)
 
     # The code and the URL come FIRST, before any browser attempt: if opening a
     # browser fails (or there is no display), the person can still finish. This
@@ -134,8 +132,7 @@ def run_device_login(
         try:
             answer = client.device_token(device_code, label or default_label())
         except ApiError as exc:
-            sys.stderr.write(f"Sign-in failed: {exc}\n")
-            raise SystemExit(1)
+            raise CommandExit(f"Sign-in failed: {exc}", 1)
 
         error = answer.get("error")
         if not error and answer.get("token"):
@@ -145,18 +142,14 @@ def run_device_login(
         elif error == "slow_down":
             interval += 5
         elif error == "access_denied":
-            sys.stderr.write("Denied in the browser.\n")
-            raise SystemExit(1)
+            raise CommandExit("Denied in the browser.", 1)
         elif error == "expired_token":
-            sys.stderr.write("The code expired. Run moment auth login again.\n")
-            raise SystemExit(1)
+            raise CommandExit("The code expired. Run moment auth login again.", 1)
         else:
-            sys.stderr.write(f"Sign-in failed: {error}\n")
-            raise SystemExit(1)
+            raise CommandExit(f"Sign-in failed: {error}", 1)
 
         if time.monotonic() >= deadline:
-            sys.stderr.write("The code expired. Run moment auth login again.\n")
-            raise SystemExit(1)
+            raise CommandExit("The code expired. Run moment auth login again.", 1)
 
     saved_to = save_human_token(answer)
     user = answer.get("user") if isinstance(answer.get("user"), dict) else {}

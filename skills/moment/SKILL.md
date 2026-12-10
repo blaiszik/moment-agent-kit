@@ -86,7 +86,7 @@ Moment holds a research project's shared context: the handoff (next step, what w
 
 ## Authorization
 
-Reading is always in scope. Writing (pages, resources, notes, handoffs, projects, tasks) needs a request for that kind of change; permission to read is not permission to write. Posting a discussion message, installing hooks, and claiming tasks each need an explicit request. On a project where you lack edit access, a write returns HTTP 202 and is queued for an editor: report it as pending, not applied (`list_proposals` shows its state). A successful write result is enough; read it back only when it looks incomplete or contradictory.
+Reading is always in scope. Writing (pages, resources, notes, handoffs, projects, tasks) needs a request for that kind of change; permission to read is not permission to write. Posting a note in a channel (a project's or a campaign's), installing hooks, and claiming tasks each need an explicit request. On a project where you lack edit access, a write returns HTTP 202 and is queued for an editor: report it as pending, not applied (`list_proposals` shows its state). A successful write result is enough; read it back only when it looks incomplete or contradictory.
 
 ## Close out
 

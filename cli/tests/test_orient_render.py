@@ -286,6 +286,26 @@ def test_orient_cli_full_flag() -> None:
         mock_client.get_project_context.assert_called_with(99, view="full")
 
 
+def test_orient_cli_bearing_flag() -> None:
+    """orient --bearing asks for view='bearing' and prints the card as is: the
+    bearing already ends in its next calls, so no second footer."""
+    mock_client = MagicMock()
+    mock_client.get_project_context.return_value = {
+        "view": "bearing",
+        "promptContext": "# Bearing: Detector study\n\nNext calls: claim_task(7)",
+        # The bounded envelope (CX Slice 2): pointers and counts, never the account fields.
+        "version": 6,
+        "manifestHash": "0123456789abcdef",
+    }
+    with patch("moment_cli.cli._get_client", return_value=mock_client), \
+         patch("moment_cli.cli._resolve_project_id", return_value=99):
+        res = runner.invoke(app, ["orient", "--bearing"])
+    assert res.exit_code == 0, res.output
+    mock_client.get_project_context.assert_called_with(99, view="bearing")
+    assert res.output.count("Next calls") == 1
+    assert "moment page-read" not in res.output
+
+
 def test_api_find_context_query_params() -> None:
     """find_context passes team, types, since as query params only when given."""
     cfg = Config(
@@ -404,6 +424,7 @@ def main() -> int:
         ("next calls section", test_next_calls_section),
         ("api get_project_context view param", test_api_get_project_context_view_param),
         ("orient cli --full flag", test_orient_cli_full_flag),
+        ("orient cli --bearing flag", test_orient_cli_bearing_flag),
         ("api find_context query params", test_api_find_context_query_params),
         ("find cli options", test_find_cli_options),
         ("raw_markdown_is_stale unit", test_raw_markdown_is_stale_unit),

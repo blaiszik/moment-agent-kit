@@ -828,25 +828,18 @@ def campaign_enlist(
     target_ids: list[int] = typer.Option(None, "--target", help="Campaign target ID; repeatable."),
     campaign: Optional[str] = typer.Option(None, "--campaign", help="Campaign slug (overrides the selection)."),
     project: Optional[str] = typer.Option(None, "--project", help="Project id or alias; defaults to the bound project."),
-    role: Optional[str] = typer.Option(None, "--role", help="Project contribution role."),
-    local_metrics: list[str] = typer.Option(None, "--local-metric", help="Local metric name; repeatable."),
 ) -> None:
-    """Enlist a project in a campaign."""
+    """Enlist a project in a campaign, or queue it for a steward."""
     cfg, client = _agent_scope()
     slug = _resolve_campaign(cfg, campaign)
     selected_project = _cli()._project_arg(project) if project else _project_id(cfg)
     if not target_ids:
         raise _usage("Provide at least one --target.")
-    if local_metrics and len(local_metrics) not in (0, len(target_ids)):
-        raise _usage("Provide one --local-metric for each --target, or none.")
+    # The agent route's body: { projectId, commitment, targetIds }.
     payload = {
         "projectId": selected_project,
         "commitment": commitment,
-        "targets": [
-            {"targetId": target, **({"localMetricName": local_metrics[index]} if local_metrics else {})}
-            for index, target in enumerate(target_ids)
-        ],
-        **({"role": role} if role else {}),
+        "targetIds": list(target_ids),
     }
     try:
         result = client.enlist_campaign_project(slug, payload)
@@ -854,6 +847,15 @@ def campaign_enlist(
         raise _refused(exc)
     if _state().get("json"):
         print_json(result)
+        return
+    if result.get("queued"):
+        proposal = result.get("proposal") or {}
+        console.print(
+            f"Project #{selected_project} queued for campaign {slug}: "
+            f"proposal #{proposal.get('id', '?')} waits for a steward."
+        )
+        if result.get("message"):
+            console.print(str(result["message"]))
         return
     console.print(f"Project #{selected_project} enlisted in campaign {slug}.")
 

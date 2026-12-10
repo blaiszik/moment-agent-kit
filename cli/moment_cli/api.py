@@ -10,7 +10,6 @@ construction, not a fallback.
 from __future__ import annotations
 
 import re
-import sys
 from typing import Any, Optional
 from urllib.parse import quote, urlencode
 
@@ -19,6 +18,20 @@ import httpx
 from moment_cli.config import DEFAULT_API_URL, Config, api_origin, human_token_expired
 
 SIGN_IN_FIRST = "Sign in first: moment auth login"
+
+
+class CommandExit(SystemExit):
+    """Stop the command with one sentence for the person and an exit code.
+
+    cli.py's root group reports it in the CLI's error format: a JSON object on
+    stderr under --json, the sentence itself otherwise. It stays a SystemExit,
+    so callers that already catch SystemExit (whoami, logout) are unchanged.
+    """
+
+    def __init__(self, message: str, exit_code: int):
+        super().__init__(exit_code)
+        self.message = message
+        self.exit_code = exit_code
 
 
 class UntrustedServerError(Exception):
@@ -118,14 +131,13 @@ class MomentApiClient:
         """The person's token, or a clean usage exit telling them how to get one."""
         token = self.config.human_token
         if not token:
-            sys.stderr.write(f"{SIGN_IN_FIRST}\n")
-            raise SystemExit(2)
+            raise CommandExit(SIGN_IN_FIRST, 2)
         if human_token_expired(self.config.human_token_expires_at):
-            sys.stderr.write(
+            raise CommandExit(
                 f"Your CLI token expired on {self.config.human_token_expires_at}. "
-                f"{SIGN_IN_FIRST}\n"
+                f"{SIGN_IN_FIRST}",
+                2,
             )
-            raise SystemExit(2)
         return token
 
     def _request(
@@ -428,10 +440,39 @@ class MomentApiClient:
         return self.delete(f"/api/v1/agents/projects/{project_id}/checklist/{item_id}")
 
     def get_project_context(
-        self, project_id: int, view: Optional[str] = None
+        self,
+        project_id: int,
+        view: Optional[str] = None,
+        *,
+        touch: Optional[bool] = None,
     ) -> dict:
-        suffix = f"?view={view}" if view else ""
+        params: list[tuple[str, str]] = []
+        if view:
+            params.append(("view", view))
+        if touch is False:
+            params.append(("touch", "0"))
+        suffix = f"?{urlencode(params)}" if params else ""
         return self.get(f"/api/v1/agents/projects/{project_id}/context{suffix}")
+
+    def list_proposals(
+        self,
+        *,
+        mine: bool = False,
+        project_id: Optional[int] = None,
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> dict:
+        params: list[tuple[str, str]] = []
+        if mine:
+            params.append(("mine", "1"))
+        if project_id is not None:
+            params.append(("projectId", str(project_id)))
+        if status:
+            params.append(("status", status))
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        query = f"?{urlencode(params)}" if params else ""
+        return self.get(f"/api/v1/agents/proposals{query}")
 
     def create_signal(self, project_id: int, payload: dict) -> dict:
         return self.post(f"/api/v1/agents/projects/{project_id}/signals", payload)
@@ -440,7 +481,7 @@ class MomentApiClient:
         return self.post(f"/api/v1/agents/projects/{project_id}/messages", payload)
 
     def list_discussions(self, project_id: int) -> dict:
-        return self.get(f"/api/v1/agents/projects/{project_id}/context")
+        return self.get(f"/api/v1/agents/projects/{project_id}/context?view=full&touch=0")
 
     def get_discussion_messages(
         self,
@@ -458,6 +499,28 @@ class MomentApiClient:
 
     def post_message(self, project_id: int, payload: dict) -> dict:
         return self.post(f"/api/v1/agents/projects/{project_id}/messages", payload)
+
+    # A campaign's shared channel ("Whole campaign"): the same three verbs.
+
+    def list_campaign_discussions(self, slug: str) -> dict:
+        return self.get(f"/api/v1/agents/campaigns/{quote(slug, safe='')}/discussions")
+
+    def get_campaign_discussion_messages(
+        self,
+        slug: str,
+        discussion_id: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> dict:
+        params: dict[str, str] = {}
+        if discussion_id is not None:
+            params["discussionId"] = str(discussion_id)
+        if limit is not None:
+            params["limit"] = str(limit)
+        query = f"?{urlencode(params)}" if params else ""
+        return self.get(f"/api/v1/agents/campaigns/{quote(slug, safe='')}/messages{query}")
+
+    def post_campaign_message(self, slug: str, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/campaigns/{quote(slug, safe='')}/messages", payload)
 
     def list_experiments(self) -> dict:
         return self.get("/api/v1/agents/experiments")

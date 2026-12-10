@@ -935,3 +935,31 @@ def test_mine_falls_back_to_the_event_project_campaign_and_prints_json(home, rep
     assert result.exit_code == 0, result.output
     out = json.loads(result.stdout)
     assert out["campaign"] == SLUG and out["project"]["id"] == PROJECT_ID and out["team"] is None
+
+
+# --- Enlistment: the agent route's own body, and both of its outcomes -----------
+
+
+def test_enlist_sends_the_agent_route_body(home, repo_config, monkeypatch):
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
+    route = f"POST /api/v1/agents/campaigns/{SLUG}/projects"
+    recorder = Recorder({route: (201, {"success": True, "queued": False, "enlistment": {"id": 5}})})
+    result = run(recorder, monkeypatch, repo_config, "campaign", "enlist", "--campaign", SLUG,
+                 "--commitment", "Detect aurorae", "--target", "3", "--target", "4")
+    assert result.exit_code == 0, result.output
+    assert recorder.body() == {"projectId": PROJECT_ID, "commitment": "Detect aurorae", "targetIds": [3, 4]}
+    assert f"Project #{PROJECT_ID} enlisted in campaign {SLUG}." in result.output
+
+
+def test_enlist_says_when_the_request_was_queued(home, repo_config, monkeypatch):
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
+    route = f"POST /api/v1/agents/campaigns/{SLUG}/projects"
+    recorder = Recorder({route: (202, {
+        "success": True, "queued": True, "proposal": {"id": 9, "status": "PENDING"},
+        "message": "Queued for a steward to review.",
+    })})
+    result = run(recorder, monkeypatch, repo_config, "campaign", "enlist", "--campaign", SLUG,
+                 "--commitment", "Detect aurorae", "--target", "3")
+    assert result.exit_code == 0, result.output
+    assert "enlisted in campaign" not in result.output
+    assert "proposal #9 waits for a steward" in result.output

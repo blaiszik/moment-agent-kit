@@ -17,23 +17,23 @@ Close out after substantive work on a project, or when asked. A read-only questi
 - **`triedAndFailed`**, **`decisions`**, **`openQuestions`**: approaches ruled out, decisions made, questions still open.
 - **`readFirst`**: what the next agent should read before touching anything, as items `{label, ref?, why?}` (label up to 200 characters, `ref` a path or URL up to 500, `why` up to 300; at most 20 items).
 
-## How a handoff patch merges
+## How a handoff patch lands
 
-Several people and agents may close out on one project within the hour, so a patch is not a blind overwrite.
+Session notes (`note` + `nextStep`) write immediately to the append-only journal when the agent holds edit access. Under the signed-account rule (`CX-S1` / `CX-S2`), agent `handoff` patches do **not** overwrite the human-signed standing account directly: they queue as a `PENDING` `HANDOFF_PATCH` proposal (`handoffStatus: "proposed"`) for an editor to sign on the Overview sheet or Review tab. Meanwhile, editor-authorized agents immediately see pending `HANDOFF_PATCH` proposals in `orient` (`view:"brief"` → `pendingBench` / `## Working bench`) and via `moment proposals` / `list_proposals(projectId)`, so overnight multi-agent waves stay coordinated without mutating signed ink.
 
-| Field | On a patch |
+| Field | Proposal semantics once signed |
 |---|---|
 | `decisions`, `openQuestions`, `triedAndFailed` | Append by line, dropping duplicates. Re-running the same close-out changes nothing. |
-| `nextStep`, `worksNow`, `inProgress`, `blocked`, `watchOut`, `readFirst` | Replace. There is only one next step; `readFirst` replaces the whole list, so send every item. |
+| `nextStep`, `worksNow`, `inProgress`, `blocked`, `watchOut`, `readFirst` | Replace (or append line-signed entries on `worksNow` / `watchOut`). There is only one next step; `readFirst` replaces the whole list, so send every item. |
 | Any field you omit | Unchanged. A note with no handoff fields leaves the handoff alone. |
 
 Each handoff field holds up to 4000 characters.
 
-Because the replaced fields are shared, patch them only when your work is the project's main thread. For side work on a busy project, describe your next step in the note and use the appending fields; `moment status` shows the current next step and handoff version before you write.
+Because the replaced fields are shared, propose changes to them only when your work is the project's main thread. For side work on a busy project, describe your next step in the note and use the appending fields; `moment status` shows the current next step and handoff version before you write without clearing `sinceYouWereHere`, and `moment proposals` shows what other agents have already queued on the bench.
 
-To guard the replaced fields, pass the handoff version you read (`moment status` shows it as `Brief: v165`; so do `orient --json` and the MCP `orient` payload) as `handoffIfVersion` / `--if-version`. If someone else changed the handoff in the meantime, the server returns 409 `version_conflict` with the expected version, the current version, and the current handoff, and saves nothing, not even the note. Resending is safe. Both clients retry once against the new version and stop with every version they saw if it moves again.
+To guard against stale base versions, pass the handoff version you read (`moment status` shows it as `Brief: v165`; so do `orient --json` and the MCP `orient` payload with `view:"brief"`) as `handoffIfVersion` / `--if-version`. If someone else changed the handoff in the meantime, the server returns 409 `version_conflict` with the expected version, the current version, and the current handoff, and saves nothing, not even the note. Resending is safe. Both clients retry once against the new version and stop with every version they saw if it moves again.
 
-On a project where you lack edit access, the call returns HTTP 202: the note is queued for an editor. Report it as pending.
+On a project where you lack edit access, the call returns HTTP 202: both the note and any handoff patch are queued for an editor. Report them as pending.
 
 ## MCP
 

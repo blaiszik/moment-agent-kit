@@ -136,11 +136,54 @@ def test_rename_uses_patch_and_prints_both_names(setup, monkeypatch):
     assert json.loads(recorder.calls[1].content) == {"name": "Aurora Lab"}
 
 
-def test_agent_key_alone_cannot_run_team_commands(setup, monkeypatch):
+def test_agent_key_alone_cannot_change_a_team(setup, monkeypatch):
     config, home = setup
     (home / ".moment.json").write_text(json.dumps({"apiKey": "agent_test"}))
     recorder = Recorder({})
-    result = run(recorder, monkeypatch, config, "team", "list", "--campaign", "first-light")
+    result = run(recorder, monkeypatch, config, "team", "create", "--campaign", "first-light", "--name", "Aurora")
+    assert result.exit_code == 2
+    assert "Team commands act as you. Sign in with: moment auth login" in result.output
+    assert recorder.calls == []
+
+
+def test_agent_key_alone_lists_teams_through_the_agent_route(setup, monkeypatch):
+    config, home = setup
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "agent_test"}))
+    recorder = Recorder({"GET /api/v1/agents/teams": (200, {"teams": [
+        {"name": "Aurora", "slug": "aurora", "memberCount": 3, "joinPolicy": "OPEN"},
+    ]})})
+    result = run(recorder, monkeypatch, config, "team", "list", "--campaign", "first-light", "--open")
+    assert result.exit_code == 0, result.output
+    assert "Aurora · aurora · 3 members · open to join" in result.output
+    assert dict(recorder.calls[0].url.params) == {"campaign": "first-light", "open": "true"}
+    assert recorder.calls[0].headers["authorization"] == "Bearer agent_test"
+
+
+def test_agent_key_alone_shows_a_team_through_its_context_route(setup, monkeypatch):
+    config, home = setup
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "agent_test"}))
+    answer = {
+        "brief": "**Aurora** — Watch the sky.\nMembers (3): Ada [LEAD]",
+        "structured": {"team": {"slug": "aurora", "name": "Aurora", "memberCount": 3}},
+        "text": "ignored",
+    }
+    recorder = Recorder({"GET /api/v1/agents/teams/aurora/context": (200, answer)})
+    result = run(recorder, monkeypatch, config, "team", "show", "aurora")
+    assert result.exit_code == 0, result.output
+    # The brief prints as written: server text in brackets is not markup.
+    assert "**Aurora** — Watch the sky." in result.output
+    assert "Members (3): Ada [LEAD]" in result.output
+    assert recorder.calls[0].headers["authorization"] == "Bearer agent_test"
+
+    as_json = run(recorder, monkeypatch, config, "--json", "team", "show", "aurora")
+    assert json.loads(as_json.stdout) == answer["structured"]
+
+
+def test_no_credentials_at_all_asks_for_a_sign_in(setup, monkeypatch):
+    config, home = setup
+    (home / ".moment.json").write_text(json.dumps({}))
+    recorder = Recorder({})
+    result = run(recorder, monkeypatch, config, "team", "show", "aurora")
     assert result.exit_code == 2
     assert "Team commands act as you. Sign in with: moment auth login" in result.output
     assert recorder.calls == []

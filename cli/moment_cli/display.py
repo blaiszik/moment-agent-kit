@@ -144,12 +144,15 @@ class AgentConsole(Console):
 console = AgentConsole(highlight=False)
 err_console = AgentConsole(stderr=True, highlight=False)
 
-# Color palette matching the original theme
-ACCENT = "#72d6ff"
-ACCENT_STRONG = "#3bb8f5"
-SPARK = "#ffd166"
-GLOW = "#8ce99a"
-ROSE = "#ff8fab"
+# Named ANSI colors, not hex: the terminal's own theme maps each name to a
+# shade that reads on its background, light or dark. Fixed hex values were
+# picked for a dark background and washed out on a light one. Piped output
+# carries no color either way (see AgentConsole above).
+ACCENT = "cyan"
+ACCENT_STRONG = "cyan"  # ANSI blue is too dark to read on many dark themes
+SPARK = "yellow"
+GLOW = "green"
+ROSE = "red"
 READ_NOW_COUNT = 3
 SAME_WRITE_SLACK_MS = 5_000
 _SENTINEL = object()
@@ -455,17 +458,32 @@ def render_brief(payload: dict, quiet: bool = False) -> None:
     meta = payload.get("metadata") or {}
 
     # 1. Header — identity + freshness at a glance.
+    view = payload.get("view")
     domain = str(p.get("domain", "")).replace("_", " ").title()
     fresh_chip = chip("STALE", ROSE) if fresh.get("stale") else chip("FRESH", GLOW)
+    mode_chip = ""
+    if view == "spinup":
+        mode_chip = f" {chip('SPIN-UP', SPARK)}"
+    elif view == "brief":
+        mode_chip = f" {chip('CANONICAL BRIEF', ACCENT)}"
     header = [
         f"[bold]{p.get('title', '(untitled)')}[/]  [dim]#{p.get('id', '?')}[/]",
-        f"{color_status(p.get('status', ''))} {chip(domain or 'GENERAL')} {fresh_chip}",
+        f"{color_status(p.get('status', ''))} {chip(domain or 'GENERAL')} {fresh_chip}{mode_chip}",
     ]
+    if view == "spinup":
+        header.append("[dim]Quick spin-up — run `moment orient --brief` for the full canonical brief.[/]")
     if fresh.get("reason"):
         header.append(f"[dim]{fresh['reason']}[/]")
     if p.get("description"):
         header += ["", p["description"]]
-    console.print(Panel("\n".join(header), title="Orient", border_style=ACCENT_STRONG))
+    header_title = (
+        "Orient (quick spin-up)"
+        if view == "spinup"
+        else "Orient (canonical brief)"
+        if view == "brief"
+        else "Orient"
+    )
+    console.print(Panel("\n".join(header), title=header_title, border_style=ACCENT_STRONG))
 
     # 2. Spin-up — fastest path to productive.
     spin = payload.get("spinUp") or {}
@@ -479,8 +497,27 @@ def render_brief(payload: dict, quiet: bool = False) -> None:
     if spin_lines:
         console.print(Panel("\n".join(spin_lines), title="Spin up", border_style=SPARK))
 
-    # 3. Handoff — the heart of the brief.
-    if handoff:
+    # 3. Project brief — prefer the server's canonical brief when present; fall back
+    #    to handoff rendering for older servers or spin-up payloads.
+    canonical_brief = payload.get("canonicalBriefMarkdown")
+    if isinstance(canonical_brief, str) and canonical_brief.strip():
+        footer_parts = []
+        if handoff:
+            footer_parts.append(f"v{handoff.get('version', '?')}")
+            if handoff.get("updatedAt"):
+                footer_parts.append(str(handoff["updatedAt"])[:10])
+            if handoff.get("updatedBy"):
+                footer_parts.append(str(handoff["updatedBy"]))
+        footer = " · ".join(footer_parts)
+        console.print(
+            Panel(
+                Markdown(canonical_brief.strip()),
+                title="Project brief",
+                border_style=GLOW,
+                subtitle=f"[dim]{footer}[/]" if footer else None,
+            )
+        )
+    elif handoff:
         footer = f"v{handoff.get('version', '?')}"
         if handoff.get("updatedAt"):
             footer += f" · {str(handoff['updatedAt'])[:10]}"
@@ -973,12 +1010,15 @@ def render_falsifier_created(payload: dict, signal_id: int) -> None:
 def render_contribution_result(payload: dict) -> None:
     if payload.get("message"):
         msg = payload["message"]
+        thread = payload.get("discussion") or {}
         lines = [
-            kv("Message", msg["id"]),
-            kv("Discussion", msg["discussionId"]),
+            kv("Note", msg["id"]),
+            kv("Thread", msg["discussionId"]),
             kv("Created", msg["createdAt"]),
         ]
-        console.print(Panel("\n".join(lines), title="Message posted", border_style=GLOW))
+        if thread.get("url"):
+            lines.append(kv("Link", thread["url"]))
+        console.print(Panel("\n".join(lines), title="Note added", border_style=GLOW))
         return
 
     if payload.get("signal"):
@@ -1159,7 +1199,10 @@ def render_bootstrap(payload: dict) -> None:
         for r in resources:
             if not r.get("ok"):
                 lines.append(f"  [rose]✗ {r.get('uri')}: {r.get('error','failed')}[/]")
-    if payload.get("handoffRefreshed"):
+    handoff = payload.get("handoff") or {}
+    if isinstance(handoff, dict) and handoff.get("status") == "pending":
+        lines.append(kv("handoff", f"pending an editor's approval (proposal #{handoff.get('proposalId', '?')})"))
+    elif payload.get("handoffRefreshed"):
         lines.append(kv("handoff", "refreshed"))
     if payload.get("sessionNoteId"):
         lines.append(kv("note", f"#{payload.get('sessionNoteId')} logged"))

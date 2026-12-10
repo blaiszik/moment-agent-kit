@@ -141,7 +141,8 @@ def test_find_forgives_the_spelling_of_types(tmp_path, monkeypatch):
 
 def _created(request):
     return httpx.Response(201, json={
-        "success": True, "sessionNote": {"id": 9}, "message": "Session note logged and handoff refreshed.",
+        "success": True, "sessionNote": {"id": 9}, "message": "Session note logged.",
+        "handoff": {"status": "pending", "proposalId": 31} if "handoff" in _body(request) else None,
     })
 
 
@@ -164,7 +165,11 @@ def test_log_next_updates_the_brief_and_new_handoff_fields_travel(tmp_path, monk
         "openQuestions": "Cap the brief?",
         "readFirst": [{"label": "docs/a.md", "why": "the contract"}, {"label": "page:roadmap"}],
     }
-    assert "note #9" in " ".join(result.output.split())
+    out = " ".join(result.output.split())
+    assert "note #9" in out
+    # The handoff patch is queued, never applied: the CLI says so plainly.
+    assert "queued as proposal #31 for an editor to approve" in out
+    assert "refreshed" not in out
 
 
 def test_a_plain_note_leaves_the_handoff_alone(tmp_path, monkeypatch):

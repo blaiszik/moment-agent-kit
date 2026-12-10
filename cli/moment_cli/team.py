@@ -1,4 +1,4 @@
-"""Human-token commands for event teams."""
+"""Event team commands. Changes act as the person; the two reads also work on an agent key."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import typer
+from rich.markup import escape
 
-from moment_cli.api import ApiError, MomentApiClient
+from moment_cli.api import ApiError, CommandExit, MomentApiClient
 from moment_cli.display import console, print_json
 
 team_app = typer.Typer(help="Find, start, and manage your event team.", no_args_is_help=True)
@@ -34,6 +35,23 @@ def _client() -> tuple[object, MomentApiClient]:
     client = MomentApiClient(cfg, human=True)
     client.human_token()
     return cfg, client
+
+
+def _reader() -> tuple[bool, MomentApiClient]:
+    """Whether a read acts as the person, and the client for it.
+
+    `team list` and `team show` change nothing, so with no sign-in they read
+    through the agent routes on the configured agent key (the routes MCP
+    `get_team_context` uses). Everything that changes a team stays on `_client`.
+    """
+    cfg = _cli()._resolve_cli_config(require_api_key=False)
+    if cfg.human_token:
+        client = MomentApiClient(cfg, human=True)
+        client.human_token()
+        return True, client
+    if cfg.api_key:
+        return False, MomentApiClient(cfg)
+    raise CommandExit(SIGN_IN, 2)
 
 
 def _failure(exc: ApiError) -> typer.Exit:
@@ -65,14 +83,15 @@ def team_list(
     """Teams at an event."""
     from urllib.parse import urlencode
 
-    _cfg, client = _client()
+    as_person, client = _reader()
     params = {"campaign": campaign}
     if q:
         params["q"] = q
     if open_only:
         params["open"] = "true"
     try:
-        payload = client.get(f"/api/teams?{urlencode(params)}")
+        route = "/api/teams" if as_person else "/api/v1/agents/teams"
+        payload = client.get(f"{route}?{urlencode(params)}")
     except ApiError as exc:
         raise _failure(exc)
     if _cli()._state.get("json"):
@@ -91,11 +110,21 @@ def team_list(
 @team_app.command("show")
 def team_show(slug: str = typer.Argument(..., help="Team slug.")) -> None:
     """Show a team and its open roles."""
-    _cfg, client = _client()
+    as_person, client = _reader()
     try:
-        payload = client.get(_team_route(slug))
+        payload = client.get(
+            _team_route(slug) if as_person
+            else f"/api/v1/agents/teams/{quote(slug, safe='')}/context"
+        )
     except ApiError as exc:
         raise _failure(exc)
+    if not as_person:
+        # The agent route answers with a ready-to-read brief above the
+        # structured record; --json prints the record alone.
+        structured = payload.get("structured")
+        _output(structured if isinstance(structured, dict) else payload,
+                escape(payload.get("brief") or payload.get("text") or slug))
+        return
     team = payload["team"]
     roles = [role["title"] for role in payload.get("roles") or [] if role.get("isOpen")]
     _output(payload, "\n".join((
