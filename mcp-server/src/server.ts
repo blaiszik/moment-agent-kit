@@ -1969,6 +1969,8 @@ const TOOLS = [
             'AI_FOR_SCIENCE',
             'MATERIALS_CHEMISTRY',
             'HEALTH_LONGEVITY',
+            'ENERGY',
+            'WEATHER',
             'ENERGY_CLIMATE',
             'COMPUTATION',
             'SYNTHETIC_BIOLOGY',
@@ -2036,7 +2038,7 @@ const TOOLS = [
         domain: {
           type: 'string',
           enum: [
-            'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY_CLIMATE',
+            'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY', 'WEATHER', 'ENERGY_CLIMATE',
             'COMPUTATION', 'SYNTHETIC_BIOLOGY', 'QUANTUM_SYSTEMS', 'NEUROSCIENCE',
             'SPACE_EXPLORATION', 'OTHER',
           ],
@@ -2077,7 +2079,7 @@ const TOOLS = [
         domain: {
           type: 'string',
           enum: [
-            'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY_CLIMATE',
+            'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY', 'WEATHER', 'ENERGY_CLIMATE',
             'COMPUTATION', 'SYNTHETIC_BIOLOGY', 'QUANTUM_SYSTEMS', 'NEUROSCIENCE',
             'SPACE_EXPLORATION', 'OTHER',
           ],
