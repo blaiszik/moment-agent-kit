@@ -247,6 +247,10 @@ def print_error(message: str, status: Optional[int] = None, hint: Optional[str] 
         err_console.print(escape(hint))
 
 
+def print_error_detail(line: str) -> None:
+    err_console.print(f"  {escape(line)}")
+
+
 def print_error_json(
     error: str,
     status: Optional[int] = None,
@@ -417,6 +421,60 @@ def render_work_context(payload: dict) -> None:
 
     console.print(Panel("\n".join(lines) if lines else "[dim]No context available.[/]",
                         title=f"Task #{task.get('id', '?')}", border_style=ACCENT_STRONG))
+    agreed = payload.get("agreedTerms")
+    if isinstance(agreed, dict) and isinstance(agreed.get("terms"), dict):
+        render_terms({"lines": agreed["terms"].get("lines"), "hash": agreed.get("hash")}, "Terms you agreed to")
+    elif payload.get("terms"):
+        render_terms(payload.get("terms"), "Terms")
+
+
+def render_terms(view: Optional[dict], heading: str = "Terms") -> None:
+    """The task's terms (researcher incentives, phase 1): the ask and its cost,
+    the deliverable, who decides, what acceptance earns and what stays
+    conditional. Conditional lines are always printed."""
+    if not isinstance(view, dict):
+        return
+    lines_obj = view.get("lines") or {}
+    if not isinstance(lines_obj, dict):
+        return
+    out: list[str] = []
+
+    def one(key: str) -> Optional[str]:
+        val = lines_obj.get(key)
+        return val if isinstance(val, str) and val.strip() else None
+
+    def many(key: str) -> list[str]:
+        val = lines_obj.get(key)
+        return [v for v in val if isinstance(v, str)] if isinstance(val, list) else []
+
+    if one("ask"):
+        out.append(kv("Ask", one("ask")))
+    for c in many("cost"):
+        out.append(kv("Cost", c))
+    if one("deliverable"):
+        out.append(kv("Deliverable", " ".join(one("deliverable").split())))
+    if one("useful"):
+        out.append(kv("Useful", one("useful")))
+    if one("review"):
+        out.append(kv("Who decides", one("review")))
+    for e in many("earns"):
+        out.append(kv("On acceptance", e))
+    for c in many("conditional"):
+        out.append(kv("Conditional", c))
+    if one("campaign"):
+        out.append(kv("Campaign", one("campaign")))
+    if one("agents"):
+        out.append(kv("Agents", one("agents")))
+    if one("leadNote"):
+        out.append(one("leadNote"))
+    for legacy in many("legacy"):
+        out.append(legacy)
+    if one("joining"):
+        out.append(f"[dim]{one('joining')}[/]")
+    if isinstance(view.get("hash"), str):
+        out.append(f"[dim]terms hash {view['hash']}[/]")
+    if out:
+        console.print(Panel("\n".join(out), title=heading, border_style=ACCENT_STRONG))
 
 
 def render_submission(payload: dict) -> None:
@@ -817,6 +875,9 @@ def render_page(payload: dict) -> None:
         console.print(Text(f"# {title}" + (f" ({meta})" if meta else "")))
     else:
         console.print(Panel(f"[bold]{escape(title)}[/]" + (f"\n[dim]{escape(meta)}[/]" if meta else ""), border_style=ACCENT_STRONG))
+    if console.is_plain() and page.get("version") is not None:
+        # On its own line, so it can be read back into `page --if-version`.
+        console.print(Text(f"version: {page['version']}"))
     body = page.get("body") or ""
     if body.strip():
         sys.stdout.write(body.rstrip() + "\n")
@@ -838,6 +899,11 @@ def write_queued(result: dict) -> bool:
         f"Queued for an editor (proposal #{proposal.get('id', '?')}): "
         f"{proposal.get('summary') or 'change'}. Not applied yet."
     ))
+    reason = str(result.get("message") or "").strip()
+    if reason:
+        console.print(Text(reason))
+    if "proposals --mine" not in reason:
+        console.print(Text("Follow it with `moment proposals --mine`."))
     return True
 
 

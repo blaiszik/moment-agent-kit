@@ -216,7 +216,22 @@ def agent_identity(config: Config) -> Optional[dict]:
         "type": agent.get("type"),
         "owner": (agent.get("owner") or {}).get("name"),
         "fingerprint": config.fingerprint,
+        "projects": _agent_projects(config),
     }
+
+
+def _agent_projects(config: Config) -> Optional[list[dict]]:
+    """What this key may do where: each project shared with its owner, with the access it has. None when unread."""
+    try:
+        payload = MomentApiClient(config).list_projects_remote(shared=True, limit=10)
+    except (ApiError, UntrustedServerError, OSError):
+        return None
+    if not isinstance(payload, dict) or payload.get("mine") != "shared":
+        return None
+    return [
+        {"id": p.get("id"), "title": p.get("title"), "access": p.get("access")}
+        for p in payload.get("items") or [] if isinstance(p, dict)
+    ]
 
 
 def render_whoami(human: Optional[dict], agent: Optional[dict], config: Config) -> None:
@@ -231,6 +246,11 @@ def render_whoami(human: Optional[dict], agent: Optional[dict], config: Config) 
     if agent:
         lines.append(kv("Agent", f"{agent.get('name')} (#{agent.get('id')})"))
         lines.append(kv("Agent key", agent.get("fingerprint")))
+        if agent.get("owner"):
+            lines.append(kv("Works for", agent["owner"]))
+        for project in agent.get("projects") or []:
+            writes = "writes land directly" if project.get("access") in ("OWNER", "EDITOR") else "writes are queued for an editor"
+            lines.append(kv("Project", f"#{project.get('id')} {project.get('title')} · {project.get('access')}: {writes}"))
     else:
         lines.append(kv("Agent", "no agent key on this machine"))
     for line in lines:

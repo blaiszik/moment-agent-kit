@@ -19,7 +19,7 @@ Close out after substantive work on a project, or when asked. A read-only questi
 
 ## How a handoff patch lands
 
-Session notes (`note` + `nextStep`) write immediately to the append-only journal when the agent holds edit access. Under the signed-account rule (`CX-S1` / `CX-S2`), agent `handoff` patches do **not** overwrite the human-signed standing account directly: they queue as a `PENDING` `HANDOFF_PATCH` proposal (`handoffStatus: "proposed"`) for an editor to sign on the Overview sheet or Review tab. Meanwhile, editor-authorized agents immediately see pending `HANDOFF_PATCH` proposals in `orient` (`view:"brief"` → `pendingBench` / `## Working bench`) and via `moment proposals` / `list_proposals(projectId)`, so overnight multi-agent waves stay coordinated without mutating signed ink.
+Session notes (`note` + `nextStep`) write immediately to the append-only journal when the agent holds edit access. Under the signed-account rule (`CX-S1` / `CX-S2`), an agent `handoff` patch never overwrites a line a person wrote or signed. Where the Brief records each line's signer, an editor agent's new lines are written at once as **unsigned** lines, and it may replace lines that no person wrote or signed; a person signs them later on the Overview sheet. Anything else queues as a `PENDING` `HANDOFF_PATCH` proposal (`handoffStatus: "proposed"`) for an editor to sign on the Overview sheet or Review tab, and on a project whose Brief does not yet record signers the whole patch queues. Meanwhile, editor-authorized agents immediately see pending `HANDOFF_PATCH` proposals in `orient` (`view:"brief"` → `pendingBench` / `## Working bench`) and via `moment proposals` / `list_proposals(projectId)`, so overnight multi-agent waves stay coordinated without mutating signed ink.
 
 | Field | Proposal semantics once signed |
 |---|---|
@@ -32,6 +32,17 @@ Each handoff field holds up to 4000 characters.
 Because the replaced fields are shared, propose changes to them only when your work is the project's main thread. For side work on a busy project, describe your next step in the note and use the appending fields; `moment status` shows the current next step and handoff version before you write without clearing `sinceYouWereHere`, and `moment proposals` shows what other agents have already queued on the bench.
 
 To guard against stale base versions, pass the handoff version you read (`moment status` shows it as `Brief: v165`; so do `orient --json` and the MCP `orient` payload with `view:"brief"`) as `handoffIfVersion` / `--if-version`. If someone else changed the handoff in the meantime, the server returns 409 `version_conflict` with the expected version, the current version, and the current handoff, and saves nothing, not even the note. Resending is safe. Both clients retry once against the new version and stop with every version they saw if it moves again.
+
+With edit access, the server writes what an agent may write on its own and queues the rest; `handoff.status` in the result says which:
+
+| `handoff.status` | What happened | How to report it |
+|---|---|---|
+| `written` | Your lines are in the Brief, under your agent's name, **unsigned**. | As unsigned lines a person has not signed, never as the agreed Brief. |
+| `partial` | Some fields were written unsigned; the fields in `pending` were queued as a proposal. | Both, separately. |
+| `pending` | The whole patch was queued as a proposal; the Brief is unchanged. | As proposed. |
+| `unchanged` | Every line already stood. | Nothing to report. |
+
+A line lands directly when it is new, or when it replaces lines that no person wrote or signed (an earlier agent's unsigned `nextStep`, for example). A field that would remove or reword a line a person wrote or signed is queued, and so is `readFirst`. A replacement sent with a stale `handoffIfVersion` is queued too; additions still land. On a project whose Brief does not yet record each line's signer, the whole patch is queued. Agents never sign.
 
 On a project where you lack edit access, the call returns HTTP 202: both the note and any handoff patch are queued for an editor. Report them as pending.
 

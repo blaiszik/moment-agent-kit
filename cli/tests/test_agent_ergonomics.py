@@ -167,9 +167,39 @@ def test_log_next_updates_the_brief_and_new_handoff_fields_travel(tmp_path, monk
     }
     out = " ".join(result.output.split())
     assert "note #9" in out
-    # The handoff patch is queued, never applied: the CLI says so plainly.
+    # A queued handoff patch is not applied: the CLI says so plainly.
     assert "queued as proposal #31 for an editor to approve" in out
     assert "refreshed" not in out
+
+
+def test_log_says_when_the_handoff_lines_were_written_unsigned(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    _serve(monkeypatch, lambda r: httpx.Response(201, json={
+        "success": True, "sessionNote": {"id": 9}, "message": "Session note logged.",
+        "handoff": {"status": "written", "version": 8, "written": ["decisions", "nextStep"], "signed": False},
+    }))
+    result = CliRunner().invoke(app, ["log", "--note", "Did the thing.", "--no-tree", "--decisions", "Use pytest."])
+    assert result.exit_code == 0, result.output
+    out = " ".join(result.output.split())
+    assert "written to the Brief (decisions, nextStep), now at version 8" in out
+    assert "unsigned until a person signs them" in out
+    assert "queued" not in out
+
+
+def test_log_reports_the_written_and_the_queued_parts_separately(tmp_path, monkeypatch):
+    _env(tmp_path, monkeypatch)
+    _serve(monkeypatch, lambda r: httpx.Response(201, json={
+        "success": True, "sessionNote": {"id": 9}, "message": "Session note logged.",
+        "handoff": {
+            "status": "partial", "version": 8, "written": ["decisions"], "signed": False,
+            "proposalId": 31, "proposalIds": [31], "pending": ["nextStep"],
+        },
+    }))
+    result = CliRunner().invoke(app, ["log", "--note", "Did the thing.", "--no-tree", "--next", "Ship it.", "--decisions", "Use pytest."])
+    assert result.exit_code == 0, result.output
+    out = " ".join(result.output.split())
+    assert "written to the Brief (decisions)" in out
+    assert "The rest (nextStep) was queued as proposal #31" in out
 
 
 def test_a_plain_note_leaves_the_handoff_alone(tmp_path, monkeypatch):
@@ -238,7 +268,7 @@ def test_writes_confirm_in_one_line_and_say_when_queued(tmp_path, monkeypatch):
     again = runner.invoke(app, ["project", "add-resource", "https://github.com/x/y"])
     assert "(already on file)" in again.stdout
     queued = runner.invoke(app, ["page", "--title", "Notes", "--body", "y", "--slug", "notes"])
-    assert queued.stdout == "Queued for an editor (proposal #77): Update page notes. Not applied yet.\n"
+    assert queued.stdout == "Queued for an editor (proposal #77): Update page notes. Not applied yet.\nFollow it with `moment proposals --mine`.\n"
 
 
 def test_find_names_the_command_that_reads_each_hit(tmp_path, monkeypatch):
@@ -299,7 +329,8 @@ def test_usage_errors_are_json_under_json(tmp_path, monkeypatch):
     runner = CliRunner()
     for args, needle in (
         (["log", "--json"], "--note"),
-        (["--json", "page-read"], "Missing argument"),
+        (["--json", "page-read"], "Expected [PROJECT] SLUG"),
+        (["--json", "project", "read-resource"], "Missing argument"),
         (["--json", "nosuch"], "No such command"),
         (["--json", "--bogus", "orient"], "No such option"),
         (["--json", "campaign", "targets"], "No campaign selected"),
@@ -321,9 +352,11 @@ def test_piped_orient_leads_with_the_lean_brief_and_names_the_next_calls(tmp_pat
     result = CliRunner().invoke(app, ["orient"])
     assert result.exit_code == 0, result.output
     assert seen[0].url.params["view"] == "spinup"
-    first, footer = result.stdout.rstrip("\n").split("\n")
+    first, footer, *writes = result.stdout.rstrip("\n").split("\n")
     assert first == "▶ NEXT STEP: ship."
-    assert "moment orient --complete" in footer and "moment page-read <slug>" in footer
+    assert "moment orient --brief" in footer and "moment page-read <slug>" in footer
+    # The write commands follow, so a session need not open with --help.
+    assert any("moment page SLUG --append" in line for line in writes)
 
     quiet = CliRunner().invoke(app, ["--quiet", "orient", "--complete"])
     assert quiet.stdout == "▶ NEXT STEP: ship.\n"

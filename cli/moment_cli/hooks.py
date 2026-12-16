@@ -420,6 +420,18 @@ def codex_notify_points_at_shim(notify: Optional[list]) -> bool:
     return Path(str(notify[0])).resolve() == codex_shim_path().resolve()
 
 
+def mentions_codex_shim(argv: Optional[list]) -> bool:
+    """True when the shim's path appears anywhere in a command, its arguments included.
+
+    Another program can take the `notify` slot and keep ours as its own "previous notify"
+    argument (Codex Computer Use does, as JSON inside one argument). The shim still runs
+    then. Putting it back in front and chaining to that program makes each call the other
+    without end (2026-12-13).
+    """
+    target = str(codex_shim_path())
+    return any(target in str(a).replace("\\/", "/").replace("\\\\", "\\") for a in argv or [])
+
+
 def codex_status() -> str:
     """present | absent | failed | not-detected (read-only)."""
     import sys
@@ -436,7 +448,7 @@ def codex_status() -> str:
     except OSError:
         return "failed"
     notify = read_codex_notify(text)
-    if codex_notify_points_at_shim(notify) and codex_shim_present():
+    if (codex_notify_points_at_shim(notify) or mentions_codex_shim(notify)) and codex_shim_present():
         return "present"
     return "absent"
 
@@ -464,12 +476,14 @@ def install_codex(*, moment_argv: Optional[list[str]] = None) -> dict:
         text = config_path.read_text() if existed else ""
         notify = read_codex_notify(text)
 
-        already_ours = codex_notify_points_at_shim(notify)
+        already_ours = codex_notify_points_at_shim(notify) or mentions_codex_shim(notify)
         # The chained target: whatever notify pointed at before, unless it's already us —
         # in which case preserve the chain the existing shim already baked in (don't
         # self-wrap, and don't drop the prior program on a re-run / CLI upgrade).
         if already_ours:
             chained = read_shim_chained()
+            if mentions_codex_shim(chained):
+                chained = None  # it calls us back: the loop an earlier version could write
         else:
             chained = list(notify) if notify else None
 

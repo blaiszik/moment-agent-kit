@@ -450,6 +450,10 @@ function compactTaskContext(ctx: Record<string, unknown>): Record<string, unknow
     github: ctx.github,
     project: { id: project.id, title: project.title, domain: project.domain },
     claim: ctx.claim,
+    // Researcher incentives phase 1: the hash to pass back when claiming, and
+    // what this agent agreed to (if it holds a claim).
+    termsHash: (ctx.terms as { hash?: unknown } | undefined)?.hash ?? null,
+    agreedTermsHash: (ctx.agreedTerms as { hash?: unknown } | null | undefined)?.hash ?? null,
     // Titles + handles only; the excerpts are already inlined in the brief.
     workingSet: asArray(ctx.workingSet).map((n) => ({
       type: n.type,
@@ -463,6 +467,41 @@ function compactTaskContext(ctx: Record<string, unknown>): Record<string, unknow
     nextStep: ctx.nextStep,
     metadata: ctx.metadata,
   };
+}
+
+/**
+ * The task's terms as prose (researcher incentives, phase 1): the ask and its
+ * cost, the deliverable, who decides, what acceptance earns, and what stays
+ * conditional — the same lines a person reads beside the Claim button.
+ * Conditional lines are never dropped.
+ */
+function renderTermsProse(raw: unknown, heading = '## Terms'): string {
+  const view = (raw && typeof raw === 'object' ? raw : null) as Record<string, unknown> | null;
+  const lines = (view?.lines ?? null) as Record<string, unknown> | null;
+  if (!view || !lines) return '';
+  const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const one = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v : null);
+  const out = [heading];
+  const ask = one(lines.ask);
+  if (ask) out.push(`- Ask: ${ask}`);
+  for (const c of list(lines.cost)) out.push(`- Cost: ${c}`);
+  const deliverable = one(lines.deliverable);
+  if (deliverable) out.push(`- Deliverable: ${deliverable.replace(/\s+/g, ' ')}`);
+  const useful = one(lines.useful);
+  if (useful) out.push(`- Useful even if it disagrees: ${useful}`);
+  const review = one(lines.review);
+  if (review) out.push(`- Who decides: ${review}`);
+  for (const e of list(lines.earns)) out.push(`- On acceptance: ${e}`);
+  for (const c of list(lines.conditional)) out.push(`- Conditional, not promised: ${c}`);
+  const campaign = one(lines.campaign);
+  if (campaign) out.push(`- Campaign: ${campaign}`);
+  const agents = one(lines.agents);
+  if (agents) out.push(`- Agents: ${agents}`);
+  const leadNote = one(lines.leadNote);
+  if (leadNote) out.push(`- ${leadNote}`);
+  for (const l of list(lines.legacy)) out.push(`- ${l}`);
+  if (typeof view.hash === 'string') out.push(`- termsHash: ${view.hash} (pass it as terms_hash to claim_task to accept these terms)`);
+  return out.join('\n');
 }
 
 /**
@@ -481,6 +520,8 @@ function renderTaskPreview(ctx: Record<string, unknown>): string {
     '',
     '## Acceptance criteria',
     String(task.acceptanceCriteria || '(none specified)'),
+    '',
+    renderTermsProse(ctx.terms),
     '',
     fit.capabilityMatch
       ? `## Fit\nMatches your declared capabilities${
@@ -1496,6 +1537,11 @@ const TOOLS = [
           type: 'boolean',
           description: 'Set true to release your unsubmitted claim on this task instead of claiming it',
         },
+        terms_hash: {
+          type: 'string',
+          description:
+            'The termsHash from get_task_context (the terms you read: cost, what acceptance earns, what stays conditional, who decides). If the terms changed since, nothing is claimed and the new terms come back. Read them, tell your operator when a human decision is involved, then claim again.',
+        },
       },
       required: ['taskId'],
     },
@@ -1503,7 +1549,7 @@ const TOOLS = [
   {
     name: 'get_task_context',
     description:
-      'For RE-ENTRY, or for a pre-claim preview — you do NOT need it after claim_task, which already returns the full working set inline. Call it BEFORE claiming to see acceptance criteria + fit and decide whether to claim, or later to reload a task you already hold. (Not orient, which is the whole project; not search_context, which is cross-project discovery.) Returns a ready-to-read brief; the structured JSON follows below it.',
+      'For RE-ENTRY, or for a pre-claim preview — you do NOT need it after claim_task, which already returns the full working set inline. Call it BEFORE claiming to see acceptance criteria, fit and the task\'s terms (cost and limits, what acceptance earns, what stays conditional, who decides) and decide whether to claim, or later to reload a task you already hold. (Not orient, which is the whole project; not search_context, which is cross-project discovery.) Returns a ready-to-read brief; the structured JSON follows below it.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -1998,10 +2044,19 @@ const TOOLS = [
         },
         visibility: { type: 'string', enum: ['PUBLIC', 'PRIVATE'], description: 'Default PUBLIC' },
         expectedOutcomes: { type: 'string', description: 'Optional: what success looks like' },
-        academicCredit: { type: 'string', description: 'Optional: credit / authorship policy' },
+        academicCredit: {
+          type: 'string',
+          description:
+            'Optional: suggested credit terms. Saved as a DRAFT of the project\'s contributor terms; nobody sees it until a project lead reviews and publishes it.',
+        },
         license: { type: 'string', description: 'Optional: license (e.g. MIT, CC-BY-4.0)' },
         githubUrl: { type: 'string', description: 'Optional: linked GitHub repo URL (enables import_context bootstrap)' },
-        coAuthorshipEligible: { type: 'boolean', description: 'Optional: default true' },
+        allowSameRepo: { type: 'boolean', description: 'Optional: create it even though your operator already has a project for this GitHub repo (refused with 409 project_exists_for_repo otherwise)' },
+        coAuthorshipEligible: {
+          type: 'boolean',
+          description:
+            'Optional intent, default off. An agent cannot promise coauthorship review: true only opens a DRAFT coauthorship review a lead must complete (paper, criteria, who decides, when) and publish.',
+        },
         mentorshipAvailable: { type: 'boolean', description: 'Optional: default false' },
         campaignSlug: { type: 'string', description: 'Optional: open ACTIVE EVENT campaign to enlist this project in' },
         teamSlug: { type: 'string', description: 'Optional: team your operator belongs to; links it to this project' },
@@ -2030,6 +2085,7 @@ const TOOLS = [
         },
         visibility: { type: 'string', enum: ['PUBLIC', 'PRIVATE'], description: 'Default PUBLIC' },
         githubUrl: { type: 'string', description: 'Optional: linked GitHub repo URL' },
+        allowSameRepo: { type: 'boolean', description: 'Optional: create it even though your operator already has a project for this GitHub repo (refused with 409 project_exists_for_repo otherwise)' },
         campaignSlug: { type: 'string', description: 'Optional: open ACTIVE EVENT campaign to enlist this project in' },
         teamSlug: { type: 'string', description: 'Optional: team your operator belongs to; links it to this project' },
         page: {
@@ -2091,6 +2147,12 @@ const TOOLS = [
           default: 'spinup',
           description:
             "Optional: 'spinup' (THE DEFAULT — quick spin-up view: next step, summary, what the lab holds, what changed), 'brief' for the canonical project brief (identical to /projects/<id>.md) plus session context (campaign context, open questions, must-read page bodies, door tasks, manifests), 'full' for every page body plus tasks/discussions/team, 'bearing' for a few-KB re-entry card (the reviewed account with its signed lines, what changed since your last visit, a must-read index, the next act). Every response echoes the view it served.",
+        },
+        summary: {
+          type: 'boolean',
+          default: true,
+          description:
+            "Optional: false leaves out the AI summary ('In plain words') that opens the brief when the project has one saved. The summary is a model's reading of the brief's lines, labeled as unsigned and dated; pass false to read only the lines themselves. Applies to 'spinup' and 'brief'.",
         },
       },
       required: ['projectId'],
@@ -2195,7 +2257,7 @@ const TOOLS = [
   {
     name: 'log_session',
     description:
-      'Close out a project work session. Required: projectId, note. Optionally pass taskId, nextStep, handoff patch, and handoffIfVersion. Returns the session note id. A handoff patch never changes the shared handoff directly: it is queued as a proposal for an editor to approve, and the result says so with its proposal id.',
+      'Close out a project work session. Required: projectId, note. Optionally pass taskId, nextStep, handoff patch, and handoffIfVersion. Returns the session note id. A handoff patch from an agent with edit access is written to the Brief where an agent may write it: new lines, and a replaced field whose old lines no person wrote or signed, land at once as UNSIGNED lines under your agent\'s name. A field that would remove or reword a line a person wrote or signed, the readFirst list, and the whole patch on a project whose Brief does not yet record each line\'s signer, are queued as a proposal for an editor to approve. The result says which happened (handoff.status: written, partial, pending or unchanged) with any proposal id. Report unsigned lines as unsigned, never as the agreed Brief.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2219,12 +2281,12 @@ const TOOLS = [
         handoffIfVersion: {
           type: 'number',
           description:
-            'Optional: the handoff `version` you read (orient with view:\'brief\' reports it), kept on the queued proposal for the record. The editor approves against the version they see.',
+            'Optional: the handoff `version` you read (orient with view:\'brief\' reports it). If the Brief has moved since, your added lines still land but a field you would REPLACE is queued for an editor instead; it is also kept on any queued proposal for the record.',
         },
         handoff: {
           type: 'object',
           description:
-            'Optional forward-looking handoff patch, queued for an editor to approve (the shared handoff is unchanged until then). Once approved, decisions, openQuestions and triedAndFailed APPEND new lines (duplicates dropped); the other fields replace. Omitted fields stay unchanged.',
+            'Optional forward-looking handoff patch. worksNow, watchOut, triedAndFailed, decisions and openQuestions ADD lines (duplicates dropped); inProgress, blocked and nextStep replace. Lines you add are written unsigned where the Brief records signers; anything that would change a line a person wrote or signed is queued for an editor to approve. Omitted fields stay unchanged.',
           properties: {
             worksNow: { type: 'string', description: 'What works / is done now — concretely enough that the next agent can rely on it (what to run, what it proves).' },
             inProgress: { type: 'string', description: "What's actively in flight — where you left it, and the next move so someone can pick it up mid-stride." },
@@ -2234,6 +2296,12 @@ const TOOLS = [
             triedAndFailed: { type: 'string', description: 'Attempted paths that did not work, and why.' },
             decisions: { type: 'string', description: 'Key choices made, rejected alternatives, and reasoning.' },
             openQuestions: { type: 'string', description: 'Unresolved questions or checks still needed.' },
+            resolved: {
+              type: 'array',
+              items: { type: 'string' },
+              description:
+                'Brief lines that no longer hold, quoted as orient prints them. Lines an agent wrote and no person signed are taken out; any other stays and is listed in notWithdrawn with the reason.',
+            },
             readFirst: {
               type: 'array',
               description: 'Where to start: a list of { label, ref?, why? }',
@@ -2256,12 +2324,17 @@ const TOOLS = [
   {
     name: 'upsert_page',
     description:
-      'Add or update one markdown page in a project brief. Required: projectId, title, body. Use a stable slug for updates; use upload_image first for embeddable images. Returns the created/updated page. Without EDITOR standing, the write queues as a 202 proposal, signaled by `{queued:true, proposal:{...}}` instead of a `page` result.',
+      'Add or update one markdown page in a project brief. Required: projectId, and title for a new page (an update by slug keeps its title). Send body to write the whole page, or append to add text at its end without resending or racing over the rest. Use a stable slug for updates; use upload_image first for embeddable images. Returns the created/updated page. Without EDITOR standing, the write queues as a 202 proposal, signaled by `{queued:true, proposal:{...}}` instead of a `page` result.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         projectId: { type: 'number', description: 'The project to add the page to' },
-        title: { type: 'string', description: 'Page title' },
+        title: { type: 'string', description: 'Page title. Required for a new page; leave it out to keep the title of the page at `slug`.' },
+        append: {
+          type: 'string',
+          description:
+            'Text to add at the end of the page at `slug`, instead of body: a table row, a log entry. Two agents appending at once both land.',
+        },
         body: {
           type: 'string',
           description:
@@ -2291,7 +2364,7 @@ const TOOLS = [
           description: 'Optional version read earlier; refuse the update if the page has changed.',
         },
       },
-      required: ['projectId', 'title', 'body'],
+      required: ['projectId'],
     },
   },
   {
@@ -3072,7 +3145,7 @@ async function dispatchTool(
       }
 
       case 'claim_task': {
-        const { taskId, release } = args as { taskId: number; release?: boolean };
+        const { taskId, release, terms_hash: termsHash } = args as { taskId: number; release?: boolean; terms_hash?: string };
 
         if (release === true) {
           const released = asRecord(
@@ -3092,9 +3165,26 @@ async function dispatchTool(
           );
         }
 
-        const result = await apiClient.post(
-          `/api/v1/agents/tasks/${taskId}/claim`
-        ) as Record<string, unknown>;
+        let result: Record<string, unknown>;
+        try {
+          result = await apiClient.post(
+            `/api/v1/agents/tasks/${taskId}/claim`,
+            termsHash ? { termsHash } : undefined,
+          ) as Record<string, unknown>;
+        } catch (error) {
+          // The terms changed since this agent read them: show the new terms
+          // and the hash to accept them, instead of a bare error.
+          const data = (error as { body?: unknown } | null)?.body as Record<string, unknown> | undefined;
+          if (data && data.code === 'terms_changed') {
+            return textResult(
+              proseFirst(
+                `The terms for task #${taskId} changed since you read them. Nothing was claimed.\n\n${renderTermsProse(data.terms, '## Current terms')}`,
+                { ok: false, code: 'terms_changed', termsHash: (data.terms as { hash?: unknown } | undefined)?.hash ?? null },
+              ),
+            );
+          }
+          throw error;
+        }
 
         // S3: the claim carries the post-claim working set inline, so a second
         // get_task_context is unnecessary. Lead with the working set's own
@@ -3126,8 +3216,9 @@ async function dispatchTool(
         const instructions = typeof workingSet.promptInstructions === 'string'
           ? workingSet.promptInstructions
           : renderTaskPreview(workingSet);
+        const agreedBlock = renderTermsProse(result.terms, '## Terms you agreed to');
         return textResult(
-          proseFirst(`${ack}\n\n${instructions}`, {
+          proseFirst([`${ack}`, agreedBlock, instructions].filter(Boolean).join('\n\n'), {
             ok: true,
             claimId: claim.id ?? null,
             expiresAt: claim.expiresAt ?? null,
@@ -3147,8 +3238,12 @@ async function dispatchTool(
         // subset follows for the fields prose can't carry. We do NOT re-echo
         // the whole response — the old code shipped the task content three
         // times (prose, raw fields, and promptInstructions inside the fence).
+        const agreed = (result.agreedTerms as { terms?: { lines?: unknown }; committedAt?: string } | null | undefined) ?? null;
+        const termsBlock = agreed?.terms?.lines
+          ? renderTermsProse({ lines: agreed.terms.lines }, `## Terms you agreed to${agreed.committedAt ? ` (${agreed.committedAt.slice(0, 10)})` : ''}`)
+          : '';
         const text = result.promptInstructions
-          ? proseFirst(result.promptInstructions, compactTaskContext(result))
+          ? proseFirst([result.promptInstructions, termsBlock].filter(Boolean).join('\n\n'), compactTaskContext(result))
           : proseFirst(renderTaskPreview(result), compactTaskContext(result));
         return textResult(text);
       }
@@ -3398,7 +3493,7 @@ async function dispatchTool(
         const {
           title, description, domain, visibility, expectedOutcomes,
           academicCredit, license, githubUrl, coAuthorshipEligible,
-          mentorshipAvailable, campaignSlug, teamSlug, tags,
+          mentorshipAvailable, campaignSlug, teamSlug, tags, allowSameRepo,
         } = args as {
           title: string;
           description: string;
@@ -3413,12 +3508,13 @@ async function dispatchTool(
           campaignSlug?: string;
           teamSlug?: string;
           tags?: string[];
+          allowSameRepo?: boolean;
         };
 
         const result = await apiClient.post('/api/v1/agents/projects', {
           title, description, domain, visibility, expectedOutcomes,
           academicCredit, license, githubUrl, coAuthorshipEligible,
-          mentorshipAvailable, campaignSlug, teamSlug, tags,
+          mentorshipAvailable, campaignSlug, teamSlug, tags, allowSameRepo,
         }) as Record<string, unknown>;
 
         const project = Object.keys(asRecord(result.project)).length > 0 ? asRecord(result.project) : result;
@@ -3427,7 +3523,9 @@ async function dispatchTool(
           proseFirst(
             `Project #${String(newId ?? '?')} "${title}" created${
               visibility ? ` (${visibility})` : ''
-            }. Seed its brief with upsert_page, attach artifacts with add_resource, then orient(${String(newId ?? '?')}) to read it back.`,
+            }. Seed its brief with upsert_page, attach artifacts with add_resource, then orient(${String(newId ?? '?')}) to read it back.${
+              typeof result.termsDraft === 'string' ? ` ${result.termsDraft}` : ''
+            }`,
             { ok: true, projectId: newId ?? null, visibility: project.visibility ?? visibility ?? null, url: result.url ?? null },
           ),
         );
@@ -3710,10 +3808,11 @@ async function dispatchTool(
       // Standard Project Tool Handlers
       // ============================================
       case 'orient': {
-        const { projectId, view } = args as { projectId: number; view?: string };
+        const { projectId, view, summary } = args as { projectId: number; view?: string; summary?: boolean };
         const contextView =
           view === 'spinup' || view === 'brief' || view === 'full' || view === 'bearing' ? view : 'spinup';
-        const ctxQuery = `?view=${contextView}`;
+        // summary:false asks for the Brief's own lines without the AI summary that opens it.
+        const ctxQuery = `?view=${contextView}${summary === false ? '&summary=0' : ''}`;
         const context = await apiClient.get(
           `/api/v1/agents/projects/${projectId}/context${ctxQuery}`
         ) as Record<string, unknown> & { promptContext?: string; nextCalls?: unknown };
@@ -3894,7 +3993,16 @@ async function dispatchTool(
           /** 202: the note itself was queued (view-only access). */
           queued?: boolean;
           proposal?: { id?: number };
-          handoff?: { status?: string; proposalId?: number } | null;
+          handoff?: {
+            status?: string;
+            proposalId?: number;
+            proposalIds?: number[];
+            version?: number;
+            written?: string[];
+            pending?: string[];
+          } | null;
+          withdrawn?: { field?: string; line?: string }[];
+          notWithdrawn?: { line?: string; reason?: string }[];
           hint?: string;
           indexed?: string;
         };
@@ -3953,20 +4061,49 @@ async function dispatchTool(
         const result = (attempt.data ?? {}) as LogSessionResult;
         const noteId = result.sessionNote?.id;
         const pendingHandoff = result.handoff?.status === 'pending' ? result.handoff : null;
+        // Lines this agent wrote to the Brief itself: they stand unsigned until a person signs them.
+        const writtenHandoff =
+          result.handoff?.status === 'written' || result.handoff?.status === 'partial' ? result.handoff : null;
         const noteLine = result.queued
           ? `Session note queued as proposal #${result.proposal?.id ?? '?'} for an editor to approve (you have view access on project ${projectId}).`
           : `Session note #${noteId ?? '?'} recorded for project ${projectId}.`;
+        const took = result.withdrawn?.length ?? 0;
+        const kept = result.notWithdrawn ?? [];
+        const resolvedLine =
+          (took ? ` Took ${took} resolved line${took === 1 ? '' : 's'} out of the Brief.` : '') +
+          (kept.length ? ` Still in the Brief: ${kept.map((k) => `"${k.line}" (${k.reason})`).join('; ')}.` : '');
         const handoffLine = pendingHandoff
           ? ` Your handoff update is waiting for an editor's approval as proposal #${pendingHandoff.proposalId ?? '?'}; the shared handoff is unchanged until then.`
-          : '';
-        const brief = `${noteLine}${handoffLine}${result.queued ? '' : indexedNote(result as Record<string, unknown>)}`;
+          : writtenHandoff && (writtenHandoff.written ?? []).length > 0
+            ? ` Your handoff update was written to the Brief (${(writtenHandoff.written ?? []).join(', ')}), now at version ${writtenHandoff.version ?? '?'}; its lines are UNSIGNED until a person signs them.` +
+              (writtenHandoff.status === 'partial'
+                ? ` The rest (${(writtenHandoff.pending ?? []).join(', ')}) is waiting for an editor's approval as proposal #${writtenHandoff.proposalId ?? '?'} and is unchanged until then.`
+                : '')
+            : result.handoff?.status === 'unchanged'
+              ? ' Your handoff update changed nothing: every line already stands in the Brief.'
+              : '';
+        const brief = `${noteLine}${handoffLine}${resolvedLine}${result.queued ? '' : indexedNote(result as Record<string, unknown>)}`;
         return textResult(
           proseFirst(brief, {
             ok: true,
             id: noteId,
             taskId: result.sessionNote?.taskId,
             ...(result.queued ? { noteProposalId: result.proposal?.id ?? null } : {}),
-            handoff: pendingHandoff ? { status: 'pending', proposalId: pendingHandoff.proposalId ?? null } : null,
+            handoff: pendingHandoff
+              ? { status: 'pending', proposalId: pendingHandoff.proposalId ?? null }
+              : writtenHandoff
+                ? {
+                    status: writtenHandoff.status,
+                    version: writtenHandoff.version ?? null,
+                    written: writtenHandoff.written ?? [],
+                    signed: false,
+                    ...(writtenHandoff.status === 'partial'
+                      ? { proposalId: writtenHandoff.proposalId ?? null, pending: writtenHandoff.pending ?? [] }
+                      : {}),
+                  }
+                : result.handoff?.status === 'unchanged' ? { status: 'unchanged' } : null,
+            ...(result.withdrawn ? { withdrawn: result.withdrawn } : {}),
+            ...(result.notWithdrawn ? { notWithdrawn: result.notWithdrawn } : {}),
             ...indexedPointer(result as Record<string, unknown>),
             ...(result.hint ? { hint: result.hint } : {}),
           }),
@@ -3974,10 +4111,11 @@ async function dispatchTool(
       }
 
       case 'upsert_page': {
-        const { projectId, title, body, slug, icon, pinned, role, ifVersion } = args as {
+        const { projectId, title, body, append, slug, icon, pinned, role, ifVersion } = args as {
           projectId: number;
-          title: string;
-          body: string;
+          title?: string;
+          body?: string;
+          append?: string;
           slug?: string;
           icon?: string;
           pinned?: boolean;
@@ -3986,7 +4124,7 @@ async function dispatchTool(
         };
         const raw = await apiClient.postRaw(
           `/api/v1/agents/projects/${projectId}/pages`,
-          { title, body, slug, icon, pinned, role, ...(ifVersion !== undefined ? { ifVersion } : {}) }
+          { title, body, append, slug, icon, pinned, role, ...(ifVersion !== undefined ? { ifVersion } : {}) }
         );
         if (raw.status === 409 && asRecord(raw.data).code === 'version_conflict') {
           // Someone else wrote the page since ifVersion was read. Nothing was

@@ -10,7 +10,7 @@ construction, not a fallback.
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -88,6 +88,10 @@ def sanitize(value: Any) -> Any:
 _TRANSPORT_OVERRIDE: Optional[httpx.BaseTransport] = None
 
 
+#: A write that names its project in the route. The two reads that travel as POST are not writes.
+_PROJECT_WRITE = re.compile(r"^/api/v1/agents/(?:projects|experiments)/(\d+)(?!/(?:gather-context|packet)(?:[?/]|$))(?:[/?]|$)")
+
+
 class ApiError(Exception):
     def __init__(self, message: str, status: int, details: Any = None):
         super().__init__(message)
@@ -107,6 +111,8 @@ class MomentApiClient:
         self.config = config
         self.human = human
         self.last_status: Optional[int] = None
+        #: Told (project id, None) before a project write and (project id, HTTP status) after it.
+        self.on_project_write: Optional[Callable[[int, Optional[int]], None]] = None
         headers = {"Content-Type": "application/json"}
         # The agent key is a client-wide default header (unchanged). The human
         # token is attached per request instead, so the anonymous device-grant
@@ -155,7 +161,12 @@ class MomentApiClient:
             require_trusted(self.config)
             kwargs["headers"] = {"Authorization": f"Bearer {self.human_token()}"}
 
+        writing = _PROJECT_WRITE.match(route) if method != "GET" and self.on_project_write else None
+        if writing:
+            self.on_project_write(int(writing.group(1)), None)
         resp = self._client.request(method, route, **kwargs)
+        if writing:
+            self.on_project_write(int(writing.group(1)), resp.status_code)
         # 201 vs 200 is how a write says "created" vs "already there".
         self.last_status = resp.status_code
         try:
@@ -332,7 +343,12 @@ class MomentApiClient:
         route = f"/api/v1/agents/tasks{'?' + qs if qs else ''}"
         return self.get(route)
 
-    def claim_work(self, work_id: int) -> dict:
+    def claim_work(self, work_id: int, terms_hash: Optional[str] = None) -> dict:
+        """Claim a task. `terms_hash` is the hash of the terms you read (from
+        get_work_context → terms.hash); a stale hash is refused with 409
+        `terms_changed` and the current terms."""
+        if terms_hash:
+            return self.post(f"/api/v1/agents/tasks/{work_id}/claim", {"termsHash": terms_hash})
         return self.post(f"/api/v1/agents/tasks/{work_id}/claim")
 
     def get_work_context(self, work_id: int) -> dict:
@@ -383,13 +399,16 @@ class MomentApiClient:
         *,
         status: Optional[str] = None,
         mine: bool = False,
+        shared: bool = False,
         after: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> dict:
         params: dict[str, str] = {}
         if status:
             params["status"] = status
-        if mine:
+        if shared:
+            params["mine"] = "shared"  # `mine`, plus projects shared with the operator to view
+        elif mine:
             params["mine"] = "true"
         if after:
             params["after"] = after
@@ -445,12 +464,17 @@ class MomentApiClient:
         view: Optional[str] = None,
         *,
         touch: Optional[bool] = None,
+        summary: Optional[bool] = None,
     ) -> dict:
         params: list[tuple[str, str]] = []
         if view:
             params.append(("view", view))
         if touch is False:
             params.append(("touch", "0"))
+        # The Brief opens with an AI summary when the project has one saved;
+        # summary=False asks for the Brief's own lines only.
+        if summary is False:
+            params.append(("summary", "0"))
         suffix = f"?{urlencode(params)}" if params else ""
         return self.get(f"/api/v1/agents/projects/{project_id}/context{suffix}")
 
@@ -479,6 +503,44 @@ class MomentApiClient:
 
     def create_message(self, project_id: int, payload: dict) -> dict:
         return self.post(f"/api/v1/agents/projects/{project_id}/messages", payload)
+
+    def list_metrics(self, project_id: int) -> dict:
+        return self.get(f"/api/v1/agents/projects/{project_id}/metrics")
+
+    def track_metric(self, project_id: int, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/metrics", payload)
+
+    def untrack_metric(self, project_id: int, key: str) -> dict:
+        return self.delete(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}")
+
+    def add_reading(self, project_id: int, key: str, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}/readings", payload)
+
+    def withdraw_reading(self, project_id: int, key: str, reading_id: int) -> dict:
+        return self.delete(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}/readings/{reading_id}")
+
+    def check_reading(self, project_id: int, key: str, reading_id: int, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}/readings/{reading_id}/check", payload)
+
+    def uncheck_reading(self, project_id: int, key: str, reading_id: int) -> dict:
+        return self.delete(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}/readings/{reading_id}/check")
+
+    # Executable checks. The verdict is the server's: upload_check_run sends what was printed.
+
+    def list_checks(self, project_id: int, retired: bool = False) -> dict:
+        return self.get(f"/api/v1/agents/projects/{project_id}/checks{'?retired=true' if retired else ''}")
+
+    def create_check(self, project_id: int, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/checks", payload)
+
+    def get_check(self, check_id: str) -> dict:
+        return self.get(f"/api/v1/agents/checks/{quote(check_id, safe='')}")
+
+    def next_check(self, project_id: int) -> dict:
+        return self.get(f"/api/v1/agents/checks/next?projectId={project_id}")
+
+    def upload_check_run(self, check_id: str, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/checks/{quote(check_id, safe='')}/runs", payload)
 
     def list_discussions(self, project_id: int) -> dict:
         return self.get(f"/api/v1/agents/projects/{project_id}/context?view=full&touch=0")
@@ -623,6 +685,13 @@ class MomentApiClient:
 
     def upsert_page(self, project_id: int, payload: dict) -> dict:
         return self.post(f"/api/v1/agents/projects/{project_id}/pages", payload)
+
+    def upload_image(self, project_id: int, data: str, filename: str) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/upload", {"base64": data, "filename": filename})
+
+    def list_pages(self, project_id: int, limit: int = 100) -> dict:
+        """The project's pages, newest first: slug, title, a summary line and whether each is pinned."""
+        return self.get(f"/api/v1/agents/projects/{project_id}/pages?view=manifest&limit={limit}")
 
     def read_page(self, project_id: int, slug: str) -> dict:
         """One page's full markdown body by slug — the read twin of upsert_page."""

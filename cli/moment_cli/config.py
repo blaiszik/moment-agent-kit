@@ -312,6 +312,14 @@ def resolve_config(
     )
     resolved_config_path = primary_path or (home_config_path_str if os.path.exists(home_config_path_str) else None)
 
+    # From a folder under the home directory with no nearer .moment.json, the
+    # walk up lands on ~/.moment.json itself. It is still the home file: its
+    # key and server stay the fallback, below the environment. Without this a
+    # wrapper that exports MOMENT_API_KEY silently acts as the saved identity.
+    # A file named with --config is the caller's explicit choice and keeps its rank.
+    walked_up_to_home = bool(same_as_primary) and not explicit_config
+    secret_home_config = repo_config if same_as_primary else home_config
+
     # Guard the "committed file = non-secret only" invariant: a repo-local
     # .moment.json (found by walking up, not ~/.moment.json) is git-tracked, so
     # an apiKey stored there is a leaked secret. Warn but keep working.
@@ -319,6 +327,7 @@ def resolve_config(
         not quiet
         and repo_config_path
         and primary_path == repo_config_path
+        and not same_as_primary
         and isinstance(repo_config.get("apiKey"), str)
         and repo_config["apiKey"].strip()
     ):
@@ -335,14 +344,13 @@ def resolve_config(
     # API key cascade — home_config (~/.moment.json) is the secret fallback.
     resolved_key = _coalesce(
         api_key,
-        repo_config.get("apiKey"),
+        None if walked_up_to_home else repo_config.get("apiKey"),
         os.environ.get("MOMENT_API_KEY"),
         os.environ.get("MOMENT_MCP_API_KEY"),
         os.environ.get("MOMENT_MCP_KEY"),
-        home_config.get("apiKey"),
+        secret_home_config.get("apiKey"),
         mcp_config.get("apiKey"),
     )
-    secret_home_config = repo_config if same_as_primary else home_config
     home_key = secret_home_config.get("apiKey")
     api_key_source = (
         "minted by login"
@@ -358,11 +366,11 @@ def resolve_config(
     home_is_primary = bool(same_as_primary)
     url_candidates = (
         (api_url, "--api-url", True),
-        (repo_config.get("apiUrl"), str(primary_path or ".moment.json"), home_is_primary),
+        (None if walked_up_to_home else repo_config.get("apiUrl"), str(primary_path or ".moment.json"), home_is_primary),
         (os.environ.get("MOMENT_API_URL"), "MOMENT_API_URL", True),
         (os.environ.get("MOMENT_MCP_API_URL"), "MOMENT_MCP_API_URL", True),
         (os.environ.get("MCP_MOMENT_API_URL"), "MCP_MOMENT_API_URL", True),
-        (home_config.get("apiUrl"), home_config_path_str, True),
+        (secret_home_config.get("apiUrl"), home_config_path_str, True),
         (mcp_config.get("apiUrl"), str(mcp_path or ".mcp.json"), False),
     )
     resolved_url, api_url_source, source_vouches = DEFAULT_API_URL, "default", True

@@ -60,30 +60,6 @@ def _write_config(tmp_path: Path) -> Path:
     return config
 
 
-def test_task_list_and_hidden_work_list_share_the_endpoint(tmp_path, monkeypatch):
-    config = _write_config(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.chdir(tmp_path / "repo")
-    calls: list[tuple[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append((request.method, request.url.path))
-        return httpx.Response(200, json={"tasks": []})
-
-    monkeypatch.setattr(api_mod, "_TRANSPORT_OVERRIDE", httpx.MockTransport(handler))
-    runner = CliRunner()
-    task = runner.invoke(app, ["--config", str(config), "--quiet", "task", "list"])
-    work = runner.invoke(app, ["--config", str(config), "--quiet", "work", "list"])
-
-    assert task.exit_code == 0, task.output
-    assert work.exit_code == 0, work.output
-    assert calls == [
-        ("GET", "/api/v1/agents/tasks"),
-        ("GET", "/api/v1/agents/tasks"),
-    ]
-    assert "moment work is now moment task" in work.stderr
-
-
 def test_record_prints_event_lines_and_json_passthrough(tmp_path, monkeypatch):
     config = _write_config(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))

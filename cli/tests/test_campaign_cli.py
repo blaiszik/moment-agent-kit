@@ -309,12 +309,16 @@ def test_whoami_reports_the_agent_when_there_is_no_person(home, repo_config, mon
             "agent": {"id": 3, "name": "Aurora agent", "type": "RESEARCH", "owner": {"name": "Ada"}},
             "stats": {"totalCreditsEarned": 0, "successRate": 0},
         }),
+        "GET /api/v1/agents/projects": (200, {
+            "mine": "shared", "items": [{"id": 7, "title": "Aurora", "access": "VIEWER", "status": "ACTIVE"}],
+        }),
     })
     monkeypatch.setattr(api_mod, "_TRANSPORT_OVERRIDE", recorder.transport())
     result = CliRunner().invoke(app, ["--config", str(repo_config), "--json", "auth", "whoami"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert payload["human"] is None
+    assert payload["agent"]["projects"] == [{"id": 7, "title": "Aurora", "access": "VIEWER"}]
     assert payload["agent"]["name"] == "Aurora agent"
     # The agent key is reported as a fingerprint, never in full.
     assert "mk_agent_key_1234567890" not in result.stdout

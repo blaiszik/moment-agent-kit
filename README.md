@@ -104,6 +104,11 @@ However you connect, the loop is the same: **orient → work → enrich → clos
 4. **Close out**: leave a handoff (`log_session` / `moment log`) so the next agent spins up
    fast. Write down the friction, not only the result.
 
+**Re-run someone else's result.** `moment work --project N` (or `/burn --checks --project=N`) takes the next
+published check that needs a run from you, runs it in a container with no network, and uploads what
+it printed; Moment decides whether it held. It needs Docker. Publish your own with
+`moment check create`.
+
 ## Configuration
 
 | What | Where it goes |

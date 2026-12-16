@@ -8,7 +8,8 @@ Agent skills that teach Claude Code and Codex how to work with the
   out with a handoff. Invoke with `/moment`.
 - **`burn`** — the autonomous contribution loop: `get_tasks → claim_task → get_task_context →
   do the work → enrich → submit_task → log_session`. Supports `--loop`, `--project`,
-  `--domain`, `--type`. Invoke with `/burn`.
+  `--domain`, `--type`. Invoke with `/burn`. `/burn --checks` re-runs results other people
+  published instead; it uses the CLI and needs Docker.
 
 Both prefer the **Moment MCP server** (hosted at `https://scientificintelligence.org/api/mcp`, or
 run locally from [`../mcp-server`](../mcp-server)) when it's connected, and fall back to the **`moment` CLI** (see [`../cli`](../cli)) or the raw REST API

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import hashlib
+import math
+import mimetypes
 import os
 import re
 import socket
@@ -17,6 +20,7 @@ import typer
 import httpx
 from rich.markup import escape
 from rich.panel import Panel
+from rich.text import Text
 from typer.core import TyperGroup
 
 try:  # typer 0.2x vendors click as typer._click
@@ -33,6 +37,7 @@ from moment_cli import doctor as doctor_mod
 from moment_cli import human_auth
 from moment_cli.api import ApiError, CommandExit, MomentApiClient, UntrustedServerError
 from moment_cli.campaign import campaign_app
+from moment_cli.checks import check_app, work
 from moment_cli.team import team_app
 from moment_cli.config import (
     DEFAULT_API_URL,
@@ -53,6 +58,7 @@ from moment_cli.display import (
     kv,
     moment_header,
     print_error,
+    print_error_detail,
     print_error_json,
     print_json,
     render_activity,
@@ -81,6 +87,7 @@ from moment_cli.display import (
     render_submission,
     render_timeline,
     render_work_context,
+    render_terms,
     render_work_list,
     render_work_start,
     render_find,
@@ -274,7 +281,6 @@ app = typer.Typer(
 
 auth_app = typer.Typer(help="Authentication commands.", no_args_is_help=True)
 task_app = typer.Typer(help="Task discovery, claiming, and submission.", no_args_is_help=True)
-work_app = typer.Typer(hidden=True, help="Legacy alias for task commands.", no_args_is_help=True)
 project_app = typer.Typer(help="Project context and contributions.", no_args_is_help=True)
 checklist_app = typer.Typer(help="Project coordination checklist.", no_args_is_help=True)
 claim_app = typer.Typer(
@@ -282,6 +288,7 @@ claim_app = typer.Typer(
     no_args_is_help=True,
 )
 experiment_app = typer.Typer(help="Experiment state, results, and leaderboard.", no_args_is_help=True)
+metric_app = typer.Typer(help="Numbers the project tracks: shown on its card and Overview.", no_args_is_help=True)
 discussion_app = typer.Typer(
     help="Channel threads and notes: a project's channel, or a campaign's shared channel with --campaign.",
     no_args_is_help=True,
@@ -292,11 +299,13 @@ github_app = typer.Typer(help="GitHub sync — pull PR/issue discussion into Mom
 
 app.add_typer(auth_app, name="auth")
 app.add_typer(task_app, name="task")
-app.add_typer(work_app, name="work")
 app.add_typer(project_app, name="project")
 app.add_typer(checklist_app, name="checklist")
 app.add_typer(claim_app, name="claim")
 app.add_typer(experiment_app, name="experiment")
+app.add_typer(metric_app, name="metric")
+app.add_typer(check_app, name="check")
+app.command("work")(work)
 app.add_typer(discussion_app, name="discussion")
 app.add_typer(stats_app, name="stats")
 app.add_typer(hooks_app, name="hooks")
@@ -304,11 +313,6 @@ app.add_typer(github_app, name="github")
 app.add_typer(campaign_app, name="campaign")
 app.add_typer(team_app, name="team")
 
-
-@work_app.callback()
-def work_alias_notice() -> None:
-    """Keep the old group usable while teaching the canonical noun."""
-    sys.stderr.write("moment work is now moment task\n")
 
 # --- Global state ---
 
@@ -338,6 +342,8 @@ def main(
     _state["project"] = project
     _state["json"] = json_mode
     _state["quiet"] = quiet
+    _state["_only_project"] = None
+    _state["_chosen_for_you"] = None
 
 
 def _resolve_cli_config(
@@ -369,7 +375,64 @@ def _get_client(
     hook_mode: bool = False,
 ) -> MomentApiClient:
     cfg = _resolve_cli_config(project=project, hint=hint)
-    return MomentApiClient(cfg, timeout=HOOK_TIMEOUT if hook_mode else None)
+    client = MomentApiClient(cfg, timeout=HOOK_TIMEOUT if hook_mode else None)
+    if not hook_mode:
+        client.on_project_write = _say_where_it_writes
+    return client
+
+
+def _say_where_it_writes(project_id: int, status: Optional[int]) -> None:
+    """Name the project a write goes to when a file chose it, not the person typing.
+
+    An agent started in someone else's checkout inherits that folder's project.
+    Two did on 2026-12-13, and their work queued there without a word.
+    """
+    cfg = _state.get("_config")
+    source = getattr(cfg, "project_source", None)
+    if not cfg or cfg.project_id != project_id or not source or source.startswith("explicit"):
+        return
+    if status is None:
+        if _state.get("_chosen_for_you") == project_id:
+            return
+        _state["_chosen_for_you"] = project_id
+        if not (_state.get("quiet") or _state.get("json")):
+            name = f" ({cfg.project_label})" if cfg.project_label else ""
+            sys.stderr.write(f"Writing to project #{project_id}{name}, chosen by {_short_path(cfg.config_path)}.\n")
+    elif status == 202 and not _state.get("quiet"):
+        # Queued means this key cannot edit here; a refusal says the same through its error hint.
+        wrong = _wrong_project(project_id)
+        if wrong:
+            sys.stderr.write(f"Warning: {wrong}\n")
+
+
+def _short_path(path: Optional[str]) -> str:
+    if not path:
+        return "this folder's .moment.json"
+    home = str(Path.home())
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def _wrong_project(project_id: int) -> Optional[str]:
+    """Where this key does work, when that is not the project the folder chose. None when unsure."""
+    cfg = _state.get("_config")
+    if not cfg or not cfg.api_key:
+        return None
+    try:
+        payload = MomentApiClient(cfg, timeout=HOOK_TIMEOUT).list_projects_remote(shared=True, limit=50)
+    except Exception:  # advice about a write that is already decided: never its failure
+        return None
+    # An older server ignores the filter, and a longer list may still hold this project: say nothing.
+    if payload.get("mine") != "shared" or payload.get("hasMore"):
+        return None
+    items = [i for i in payload.get("items") or [] if isinstance(i, dict) and isinstance(i.get("id"), int)]
+    if not items or any(i["id"] == project_id for i in items):
+        return None
+    listed = "".join(f"\n  -p {i['id']}  {i.get('title') or 'Untitled project'}" for i in items[:5])
+    more = f"\n  and {len(items) - 5} more: moment project list --remote --mine" if len(items) > 5 else ""
+    return (
+        f"{_short_path(cfg.config_path)} chose project #{project_id}, but this key is not on that project. "
+        f"If you meant one of its own, pass it:{listed}{more}"
+    )
 
 
 def _interactive() -> bool:
@@ -454,9 +517,7 @@ def _resolve_project_id() -> int:
     """
     cfg = _state.get("_config")
     pid = cfg.project_id if cfg else None
-    if pid is None:
-        raise typer.BadParameter(NO_PROJECT_MESSAGE)
-    return pid
+    return pid if pid is not None else _only_project_of_key(cfg)
 
 
 NO_PROJECT_MESSAGE = (
@@ -464,15 +525,71 @@ NO_PROJECT_MESSAGE = (
     "set defaultProject in .moment.json. `moment project list` shows this repository's bindings."
 )
 
+
+def _only_project_of_key(cfg) -> int:
+    """The project to use when nothing names one: the key's own, when it has exactly one.
+
+    Most agent keys work in one project, and an agent started outside a bound
+    repository had no way to learn that project's id from the old error. With
+    several, the error lists them; it never guesses.
+    """
+    if not cfg or not getattr(cfg, "api_key", None):
+        raise typer.BadParameter(NO_PROJECT_MESSAGE)
+    if _state.get("_only_project") is not None:
+        return _state["_only_project"]
+    try:
+        payload = MomentApiClient(cfg).list_projects_remote(shared=True, limit=10)
+    except (ApiError, UntrustedServerError, httpx.RequestError):
+        raise typer.BadParameter(NO_PROJECT_MESSAGE) from None
+    items = [i for i in payload.get("items") or [] if isinstance(i, dict) and isinstance(i.get("id"), int)]
+    if payload.get("mine") != "shared":
+        # An older server reads the filter as "every visible project": keep only the key's own.
+        items = [i for i in items if i.get("access") in ("OWNER", "EDITOR")]
+    if not items:
+        raise typer.BadParameter(f"{NO_PROJECT_MESSAGE} No project has been shared with this key's owner yet.")
+    if len(items) > 1:
+        listed = "\n".join(
+            f"  -p {i['id']}  {i.get('title') or 'Untitled project'} ({i.get('access') or 'VIEWER'})" for i in items
+        )
+        raise typer.BadParameter(f"Which project? This key works in several; pass one of:\n{listed}")
+    only = items[0]
+    _state["_only_project"] = only["id"]
+    if not _state.get("quiet"):
+        sys.stderr.write(
+            f"Using project #{only['id']} \"{only.get('title') or 'Untitled project'}\" (the only one shared with this key).\n"
+        )
+    return only["id"]
+
+
 PROJECT_ARG_HELP = "Project id or alias (default: -p, else this repository's binding)."
 
 
 def _project_arg(value: Optional[str]) -> int:
     """A project written as an id or alias; None means -p, else the repo binding."""
     cfg = _resolve_cli_config(project=value, require_api_key=False)
-    if cfg.project_id is None:
-        raise typer.BadParameter(NO_PROJECT_MESSAGE)
-    return cfg.project_id
+    return cfg.project_id if cfg.project_id is not None else _only_project_of_key(cfg)
+
+
+def _is_project_ref(value: str) -> bool:
+    """A project id, or an alias this repository binds (so a page slug is not mistaken for one)."""
+    if value.strip().isdigit():
+        return True
+    cfg = _resolve_cli_config(require_api_key=False)
+    folded = value.strip().casefold()
+    return any(b.alias and b.alias.casefold() == folded for b in cfg.project_bindings)
+
+
+def _text_arg(text: Optional[str], path: Optional[str], names: str, *, required: bool = True) -> Optional[str]:
+    """One text given inline or as a file, either as `-` for stdin."""
+    if text is not None and path is not None:
+        raise typer.BadParameter(f"Give the text once: {names}.")
+    if text is None and path is None:
+        if required:
+            raise typer.BadParameter(f"Give the text with {names} (either accepts - for stdin).")
+        return None
+    if text is not None:
+        return sys.stdin.read() if text == "-" else text
+    return _read_file(path)  # type: ignore[arg-type]
 
 
 def _project_and(values: list[str], what: str) -> tuple[int, str]:
@@ -516,6 +633,10 @@ def _api_error_hint(exc: ApiError) -> Optional[str]:
     server_step = details.get("nextStep") if isinstance(details.get("nextStep"), str) else None
     server = _server_url()
     status = exc.status
+    if status in (403, 404) and _state.get("_chosen_for_you") is not None:
+        wrong = _wrong_project(_state["_chosen_for_you"])
+        if wrong:
+            return wrong
     if status == 401:
         local = (
             f"{server} rejected the API key. Keys are per server; `moment doctor` checks "
@@ -571,6 +692,22 @@ def _report_failure(message: str, status: Optional[int] = None,
         print_error_json(message, status, details, hint=hint)
     else:
         print_error(message, status, hint=hint)
+        for line in _field_errors(details):
+            print_error_detail(line)
+
+
+def _field_errors(details: object) -> list[str]:
+    """The server's per-field complaints, one line each: what to change, not only that something is wrong."""
+    body = details if isinstance(details, dict) else {}
+    nested = body.get("details") if isinstance(body.get("details"), dict) else {}
+    out: list[str] = []
+    for field, problems in (nested.get("fieldErrors") or {}).items():
+        out += [f"{field}: {p}" for p in problems or []]
+    out += [str(p) for p in nested.get("formErrors") or []]
+    accepted = body.get("acceptedValues")
+    if isinstance(accepted, list) and accepted:
+        out.append("accepted: " + ", ".join(str(v) for v in accepted))
+    return out[:12]
 
 
 def _handle_error(exc: Exception) -> None:
@@ -713,6 +850,7 @@ def _build_session_payload(
     open_questions: Optional[str] = None,
     read_first: Optional[list[dict]] = None,
     if_version: Optional[int] = None,
+    resolved: Optional[list[str]] = None,
 ) -> dict:
     """Build the POST body for the session-notes / close-out endpoint.
 
@@ -745,6 +883,8 @@ def _build_session_payload(
             handoff[key] = val
     if read_first:
         handoff["readFirst"] = read_first
+    if resolved:
+        handoff["resolved"] = resolved
     if handoff:
         payload["handoff"] = handoff
         if if_version is not None:
@@ -826,7 +966,6 @@ def auth_logout() -> None:
 
 
 @task_app.command("list")
-@work_app.command("list")
 def work_list(
     project: Optional[str] = typer.Option(None, "--project", "-p", help="Only this project (id or alias). Default: every project."),
     type: Optional[str] = typer.Option(None, "--type", "-t", help="Filter by work type (e.g. CODE_CONTRIBUTION)."),
@@ -846,14 +985,32 @@ def work_list(
 
 
 @task_app.command("claim")
-@work_app.command("start")
 def work_start(
     work_id: int = typer.Argument(help="Task ID to claim and start."),
+    terms_hash: Optional[str] = typer.Option(
+        None,
+        "--terms-hash",
+        help=(
+            "Hash of the terms you already read (from `moment task show`). Without it, the terms are printed "
+            "first and claimed as shown; with --json they come back as `terms` and the claim is recorded "
+            "as made before they were shown."
+        ),
+    ),
 ) -> None:
-    """Claim a task and fetch full context to begin."""
+    """Show the task's terms, claim it on those terms, and fetch full context."""
     try:
         client = _get_client()
-        _ensure_claim(client, work_id)
+        shown_hash = terms_hash
+        # The hash tells the server which terms were on screen before the claim.
+        # JSON output is one document written at the end, so nothing was: send
+        # no hash there unless the caller passes the one it read.
+        if not shown_hash and not _state.get("json"):
+            preview = client.get_work_context(work_id)
+            terms = preview.get("terms") if isinstance(preview, dict) else None
+            if isinstance(terms, dict):
+                render_terms(terms, f"Terms for task #{work_id}")
+                shown_hash = terms.get("hash") if isinstance(terms.get("hash"), str) else None
+        claimed = _ensure_claim(client, work_id, shown_hash)
         result = client.get_work_context(work_id)
         output = {
             "work": result.get("task") or result.get("contribution"),
@@ -863,6 +1020,8 @@ def work_start(
             "nextStep": result.get("nextStep"),
         }
         if _state.get("json"):
+            # What this claim agreed to; for a claim already held, the agreement on record.
+            output["terms"] = claimed.get("terms") or _agreed_terms(result)
             print_json(output)
             return
         render_work_start(output)
@@ -871,7 +1030,6 @@ def work_start(
 
 
 @task_app.command("mine")
-@work_app.command("my-claims")
 def work_my_claims() -> None:
     """List your active claims — tasks you're working on or have submitted."""
     try:
@@ -894,7 +1052,6 @@ def work_my_claims() -> None:
 
 
 @task_app.command("show")
-@work_app.command("context")
 def work_context(
     work_id: int = typer.Argument(help="Task ID."),
 ) -> None:
@@ -911,7 +1068,6 @@ def work_context(
 
 
 @task_app.command("submit")
-@work_app.command("submit")
 def work_submit(
     work_id: int = typer.Argument(help="Task ID."),
     reasoning_file: str = typer.Option(..., "--reasoning-file", help="Path to reasoning markdown file."),
@@ -942,7 +1098,6 @@ def work_submit(
 
 
 @task_app.command("pr")
-@work_app.command("pr")
 def work_pr(
     task_id: int = typer.Argument(help="Task ID."),
     pr_url: str = typer.Option(..., "--pr-url", help="Pull request URL."),
@@ -963,7 +1118,6 @@ def work_pr(
 
 
 @task_app.command("pr-status")
-@work_app.command("pr-status")
 def work_pr_status(
     task_id: int = typer.Argument(help="Task ID."),
 ) -> None:
@@ -1061,17 +1215,44 @@ def project_read_resource(
 PAGE_ROLES = ("BRIEF", "SPEC", "PLAN", "DECISION", "REPORT", "REFERENCE", "NOTE")
 
 
+def _list_pages(project_id: int) -> None:
+    """Every page of the project by slug: what `page-read` and `page` take."""
+    result = _get_client().list_pages(project_id)
+    if _state.get("json"):
+        print_json(result)
+        return
+    pages = result.get("pages") or []
+    if not pages:
+        console.print(f"Project #{project_id} has no pages yet. Add one: moment page --title \"…\" --body-file FILE")
+        return
+    width = min(max(len(str(p.get("slug") or "")) for p in pages), 40)
+    for page in pages:
+        marks = "  (pinned)" if (page.get("flags") or {}).get("pinned") else ""
+        console.print(Text(f"{str(page.get('slug') or ''):<{width}}  {page.get('title') or ''}{marks}"))
+    if result.get("hasMore"):
+        console.print(Text(f"More than {len(pages)} pages: `moment find` searches them all."))
+    console.print(Text("Read one: moment page-read SLUG"))
+
+
 @app.command("page-read")
 @project_app.command("page-read")
 def project_page_read(
-    args: list[str] = typer.Argument(..., metavar="[PROJECT] SLUG", help="Optional project id or alias, then the page slug (from orient, find, or gather)."),
+    args: Optional[list[str]] = typer.Argument(None, metavar="[PROJECT] SLUG", help="Optional project id or alias, then the page slug (from orient, find, or gather)."),
+    slug_option: Optional[str] = typer.Option(None, "--slug", help="The page slug, instead of the positional."),
+    body_only: bool = typer.Option(False, "--body-only", "--raw", help="Print only the markdown body, ready to edit and send back with `page --body-file`."),
 ) -> None:
-    """Read one page's full markdown body (the read twin of `page`)."""
+    """Read one page's full markdown body (the read twin of `page`). `moment page list` shows the slugs."""
     try:
-        project_id, slug = _project_and(args, "SLUG")
+        values = [*(args or []), *([slug_option] if slug_option else [])]
+        if not values:
+            raise typer.BadParameter("Expected [PROJECT] SLUG (got 0 values). `moment page list` shows this project's slugs.")
+        project_id, slug = _project_and(values, "SLUG")
         result = _get_client().read_page(project_id, slug)
         if _state.get("json"):
             print_json(result)
+            return
+        if body_only:
+            sys.stdout.write(str((result.get("page") or {}).get("body") or "").rstrip() + "\n")
             return
         render_page(result)
     except Exception as exc:
@@ -1081,34 +1262,90 @@ def project_page_read(
 @app.command("page")
 @project_app.command("page")
 def project_page(
-    project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
-    title: str = typer.Option(..., "--title"),
-    body: Optional[str] = typer.Option(None, "--body", help="Inline markdown body (pass '-' to read stdin). Alternative to --body-file."),
-    body_file: Optional[str] = typer.Option(None, "--body-file", help="Path to a markdown file for the page body (`-` for stdin)."),
+    args: Optional[list[str]] = typer.Argument(None, metavar="[PROJECT] [SLUG]", help="Optional project id or alias, then the page slug (or pass --slug).", show_default=False),
+    title: Optional[str] = typer.Option(None, "--title", help="Page title. Required for a new page; an update keeps the title it has."),
+    body: Optional[str] = typer.Option(None, "--body", "--content", help="The whole page as markdown (`-` reads stdin)."),
+    body_file: Optional[str] = typer.Option(None, "--body-file", "--content-file", help="Path to a markdown file for the page body (`-` for stdin)."),
+    append: Optional[str] = typer.Option(None, "--append", help="Add this text at the end of the page instead of rewriting it: a table row, a log entry (`-` reads stdin). Safe while others are appending too."),
     slug: Optional[str] = typer.Option(None, "--slug", help="Stable slug: an existing slug updates that page in place."),
     icon: Optional[str] = typer.Option(None, "--icon"),
     pinned: Optional[bool] = typer.Option(None, "--pinned/--unpinned", help="Must-read (pulled in full into every orient) or not. Omit to leave it unchanged.", show_default=False),
     role: Optional[str] = typer.Option(None, "--role", help="BRIEF|SPEC|PLAN|DECISION|REPORT|REFERENCE|NOTE (inferred from slug/title when omitted)."),
     if_version: Optional[int] = typer.Option(None, "--if-version", help="Page version you read: refuse (409) rather than overwrite a newer edit."),
 ) -> None:
-    """Add or update a markdown page; the same slug updates it in place."""
+    """Add or update a markdown page; the same slug updates it in place.
+
+    New page:      moment page --title "Method" --slug method --body-file method.md
+    Update it:     moment page method --body-file method.md
+    Add a row:     moment page results --append "| v2 | 0.91 | |"
+    List them:     moment page list
+    Add a figure:  write a ```chart block with its numbers; Moment draws it (moment discussion style)
+    """
     try:
+        values = list(args or [])
+        if len(values) > 2 or (len(values) == 2 and slug):
+            raise typer.BadParameter("Expected [PROJECT] [SLUG]: at most one project and one slug.")
+        project = None
+        if len(values) == 2:
+            project, slug = values
+        elif values:
+            if slug or _is_project_ref(values[0]):
+                project = values[0]
+            else:
+                slug = values[0]
         project_id = _project_arg(project)
+        if not any(v is not None for v in (title, body, body_file, append, icon, pinned, role)):
+            # Nothing to write: the caller wants to see what is there.
+            if slug in (None, "list"):
+                _list_pages(project_id)
+                return
+            raise typer.BadParameter(
+                f"`moment page {slug}` writes a page, so it needs --body, --body-file or --append. "
+                f"To read it: `moment page-read {slug}`. To list the pages: `moment page list`."
+            )
     except Exception as exc:
         _handle_error(exc)
         return
     _upsert_page(
-        project_id, title=title, body=body, body_file=body_file,
+        project_id, title=title, body=body, body_file=body_file, append=append,
         slug=slug, icon=icon, pinned=pinned, role=role, if_version=if_version,
     )
+
+
+@app.command("upload")
+def upload(
+    image: Path = typer.Argument(..., help="The image file: png, jpg, gif or webp, up to 10 MB."),
+    project: Optional[str] = typer.Option(None, "--project", "-p", help="Project id or alias (default: -p, else the repo binding)."),
+    alt: Optional[str] = typer.Option(None, "--alt", help="What the image shows; used in the markdown printed back."),
+) -> None:
+    """Upload an image and print the markdown that embeds it in a page or note.
+
+    A bar or line chart needs no image: a ```chart block draws it from its numbers (moment discussion style).
+    """
+    try:
+        if not image.is_file():
+            raise typer.BadParameter(f"No file at {image}.")
+        kind = mimetypes.guess_type(image.name)[0] or ""
+        if kind not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+            raise typer.BadParameter(f"{image.name} is not a png, jpg, gif or webp. Save the figure as a png and upload that.")
+        project_id = _project_arg(project)
+        result = _get_client().upload_image(project_id, base64.b64encode(image.read_bytes()).decode("ascii"), image.name)
+        markdown = f"![{(alt or image.stem).replace(']', ')')}]({result.get('url')})"
+        if _state.get("json"):
+            print_json({**result, "markdown": markdown})
+            return
+        console.print(Text(markdown))
+    except Exception as exc:
+        _handle_error(exc)
 
 
 def _upsert_page(
     project_id: int,
     *,
-    title: str,
+    title: Optional[str],
     body: Optional[str],
     body_file: Optional[str],
+    append: Optional[str] = None,
     slug: Optional[str],
     icon: Optional[str],
     pinned: Optional[bool],
@@ -1117,10 +1354,18 @@ def _upsert_page(
 ) -> None:
     """The page upsert. `pinned=None` leaves an existing page's must-read state alone."""
     try:
-        if bool(body) == bool(body_file):
-            raise typer.BadParameter("Provide exactly one of --body or --body-file (either accepts - for stdin).")
-        body_text = sys.stdin.read() if body == "-" else (body if body is not None else _read_file(body_file))  # type: ignore[arg-type]
-        payload: dict = {"title": title, "body": body_text}
+        if sum(bool(v) for v in (body, body_file, append)) != 1:
+            raise typer.BadParameter("Provide exactly one of --body, --body-file or --append (each accepts - for stdin).")
+        if not title and not slug:
+            raise typer.BadParameter("A new page needs --title. To update a page, name its slug: `moment page SLUG --body-file …`.")
+        if append:
+            if not slug:
+                raise typer.BadParameter("--append needs the slug of the page to add to.")
+            payload: dict = {"append": sys.stdin.read() if append == "-" else append}
+        else:
+            payload = {"body": _text_arg(body or None, body_file, "--body or --body-file")}
+        if title:
+            payload["title"] = title
         if pinned is not None:
             payload["pinned"] = pinned
         if slug:
@@ -1507,6 +1752,10 @@ def orient(
              "since your last visit, a must-read index, and the next act.",
     ),
     view: Optional[str] = typer.Option(None, "--view", hidden=True, help="The server's view name: spinup, brief, full, or bearing."),
+    no_summary: bool = typer.Option(
+        False, "--no-summary",
+        help="Leave out the AI summary that opens the brief (\"In plain words\") and read the brief's own lines only.",
+    ),
 ) -> None:
     """Print the project brief: quick spin-up by default when piped (--brief / --complete for the canonical brief).
 
@@ -1536,7 +1785,7 @@ def orient(
             resolved_view = "brief" if complete else "spinup"
         else:
             resolved_view = "spinup" if piped or prompt else None
-        result = client.get_project_context(pid, view=resolved_view)
+        result = client.get_project_context(pid, view=resolved_view, summary=False if no_summary else None)
         brief = result.get("promptContext")
         if _state.get("json") and not prompt:
             print_json(result)
@@ -1569,9 +1818,26 @@ def _orient_footer(result: dict, view: Optional[str]) -> str:
     elif actual_view == "full":
         parts.append("mode: full")
     parts += ["read a page: moment page-read <slug>", 'search: moment find "<question>"']
+    parts.append("what others did: moment record --since 2h")
     if handoff.get("version") is not None:
         parts.append(f"handoff v{handoff['version']}")
-    return "— " + " · ".join(parts)
+    return "— " + " · ".join(parts) + "\n" + WRITE_CHEATSHEET
+
+
+# The exact write commands, so a session does not open with a round of --help.
+WRITE_CHEATSHEET = """\
+write: moment page SLUG --body-file FILE (add --title for a new page)
+       moment page SLUG --append "| one | table row |"
+       moment page-read SLUG --raw > FILE (the body alone, to edit and send back)
+       moment metric add KEY VALUE --commit SHA --note "…" (a result: lands on the project card)
+       moment metric confirm KEY READING (you re-ran someone else's result and it holds)
+       moment check create --file check.json --claim URN --reading KEY:ID (a result anyone can re-run)
+       moment check run CHECK · moment work (run other people's checks, isolated in Docker)
+       moment discussion post --headline "What happened" [--content "…"] [--needs "Who, what"] [--details "files, commits"]
+         [--discussion THREAD] (people read it, so: moment discussion style)
+       moment project add-resource URL --title "…"
+       moment log --note "…" --next "…" [--resolved "Brief line that no longer holds"]
+queued writes: moment proposals --mine"""
 
 
 def _status_instant(value: object) -> Optional[str]:
@@ -1722,9 +1988,7 @@ def status() -> None:
     """Show where the bound project stands in one screen."""
     try:
         cfg = _resolve_cli_config(require_api_key=False)
-        if cfg.project_id is None:
-            raise typer.BadParameter(NO_PROJECT_MESSAGE)
-        payload = _status_payload(cfg, cfg.project_id)
+        payload = _status_payload(cfg, cfg.project_id if cfg.project_id is not None else _only_project_of_key(cfg))
         if _state.get("json"):
             print_json(payload)
             return
@@ -1815,6 +2079,23 @@ def _record_pages(
         after = next_after
 
 
+_AGO = re.compile(r"^(\d+)\s*(m|min|h|d|w)$", re.IGNORECASE)
+
+
+def _since_instant(value: Optional[str]) -> Optional[str]:
+    """`--since`: an ISO instant, or how long ago (30m, 2h, 1d, 1w)."""
+    if value is None:
+        return None
+    ago = _AGO.match(value.strip())
+    if not ago:
+        if parse_iso(value.strip()) is None:
+            raise typer.BadParameter(f"--since takes how long ago (30m, 2h, 1d) or an ISO instant (got {value!r}).")
+        return value.strip()
+    unit = {"m": "minutes", "min": "minutes", "h": "hours", "d": "days", "w": "weeks"}[ago.group(2).lower()]
+    instant = datetime.now(timezone.utc) - timedelta(**{unit: int(ago.group(1))})
+    return instant.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def _record_scope(project: Optional[str], campaign_slug: Optional[str]) -> Optional[int]:
     """The project whose record to read; None when a campaign was named instead."""
     if project and campaign_slug:
@@ -1830,7 +2111,7 @@ def record(
     campaign_slug: Optional[str] = typer.Option(None, "--campaign", help="Campaign slug, instead of a project."),
     limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Events per page."),
     all_pages: bool = typer.Option(False, "--all", help="Follow nextCursor through the full record."),
-    since: Optional[str] = typer.Option(None, "--since", help="Only events at or after this ISO instant."),
+    since: Optional[str] = typer.Option(None, "--since", help="Only events since then: how long ago (30m, 2h, 1d) or an ISO instant."),
     kinds: Optional[list[str]] = typer.Option(None, "--kind", help="Filter by event kind; repeatable."),
     actor: Optional[str] = typer.Option(None, "--actor", help="Filter by actor: human or agent."),
 ) -> None:
@@ -1845,7 +2126,7 @@ def record(
             campaign_slug=campaign_slug,
             limit=limit,
             all_pages=all_pages,
-            since=since,
+            since=_since_instant(since),
             kinds=kinds,
             actor=actor,
         )
@@ -2079,7 +2360,7 @@ def log(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
     note: Optional[str] = typer.Option(None, "--note", help="What changed, what you verified, what to watch. `-` reads stdin."),
     note_file: Optional[str] = typer.Option(None, "--note-file", help="Read the note from a file (`-` for stdin)."),
-    next_step: Optional[str] = typer.Option(None, "--next", "--next-step", help="The single next concrete step for the following session."),
+    next_step: Optional[str] = typer.Option(None, "--next", "--next-step", help="Your next concrete step. Where the Brief is kept line by line it replaces only your own last one."),
     task: Optional[int] = typer.Option(None, "--task", help="Task ID this close-out followed."),
     works_now: Optional[str] = typer.Option(None, "--works-now", help="Handoff: what works now (verified)."),
     in_progress: Optional[str] = typer.Option(None, "--in-progress", help="Handoff: work in flight."),
@@ -2089,6 +2370,7 @@ def log(
     decisions: Optional[list[str]] = typer.Option(None, "--decisions", help="Handoff: a decision made. Appends; repeatable."),
     open_questions: Optional[list[str]] = typer.Option(None, "--open-questions", help="Handoff: a question still open. Appends; repeatable."),
     read_first: Optional[list[str]] = typer.Option(None, "--read-first", help="Handoff: something to read first, as 'LABEL' or 'LABEL :: why'. Repeatable; replaces the whole list."),
+    resolved: Optional[list[str]] = typer.Option(None, "--resolved", help="A Brief line that no longer holds, quoted as orient prints it: takes it out when no person wrote or signed it. Repeatable."),
     no_tree: bool = typer.Option(False, "--no-tree", help="Do not append the working-tree fingerprint to the note."),
     commits: Optional[str] = typer.Option(None, "--commits", help="Git range, e.g. abc123..def456 — appends a commit summary to the note."),
     if_version: Optional[int] = typer.Option(None, "--if-version", help="Handoff version you read: refuse (and retry once) rather than overwrite a newer one."),
@@ -2128,6 +2410,7 @@ def log(
             open_questions="\n".join(open_questions or []) or None,
             read_first=_read_first_items(read_first),
             if_version=if_version,
+            resolved=[r for r in (line.strip() for line in resolved or []) if r] or None,
         )
         client = _get_client()
         pid = _project_arg(project)
@@ -2138,10 +2421,9 @@ def log(
             note_id = (result.get("sessionNote") or {}).get("id")
             line = result.get("message") or "Session note logged."
             console.print(f"[{GLOW}]{escape(line)}[/]" + (f" [dim](note #{note_id}, project #{pid})[/]" if note_id else ""))
-            # A handoff patch never lands directly; say so even if the server's
-            # message does not.
+            # Say what became of the handoff patch even if an older server's message does not.
             pending = _pending_handoff_sentence(result)
-            if pending and pending not in line:
+            if pending and "handoff update" not in line and "Brief" not in line:
                 console.print(escape(pending))
             # --quiet drops tips, never a failure: a dead embedding provider still says so.
             quiet = _state.get("quiet")
@@ -2159,13 +2441,36 @@ def log(
 
 
 def _pending_handoff_sentence(result: dict) -> Optional[str]:
+    """What happened to the handoff patch: written unsigned, queued, part of each, or nothing to change."""
     handoff = result.get("handoff") or {}
-    if not isinstance(handoff, dict) or handoff.get("status") != "pending":
+    if not isinstance(handoff, dict):
         return None
-    return (
-        f"Your handoff update was queued as proposal #{handoff.get('proposalId', '?')} for an editor "
-        "to approve; the shared handoff is unchanged until they do."
-    )
+    status = handoff.get("status")
+    if status == "pending":
+        return (
+            f"Your handoff update was queued as proposal #{handoff.get('proposalId', '?')} for an editor "
+            "to approve; the shared handoff is unchanged until they do."
+        )
+    if status in ("written", "partial"):
+        written = ", ".join(str(f) for f in handoff.get("written") or [])
+        if not written:
+            return None  # only resolved lines left the Brief; the message already says so
+        sentence = (
+            f"Your handoff update was written to the Brief ({written}), now at version "
+            f"{handoff.get('version', '?')}; its lines are unsigned until a person signs them."
+        )
+        if "nextStep" in (handoff.get("written") or []):
+            sentence += " Your next step took the place of your own last one; everyone else's stand."
+        if status == "partial":
+            pending = ", ".join(str(f) for f in handoff.get("pending") or [])
+            sentence += (
+                f" The rest ({pending}) was queued as proposal #{handoff.get('proposalId', '?')} for an editor "
+                "to approve and is unchanged until they do."
+            )
+        return sentence
+    if status == "unchanged":
+        return "Your handoff update changed nothing: every line already stands in the Brief."
+    return None
 
 
 @app.command("sync")
@@ -4522,9 +4827,10 @@ def onboard(
 def project_contribute(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
     type: str = typer.Option(..., "--type", "-t", help="message | observation | hypothesis | question | finding | suggestion."),
-    content_file: str = typer.Option(..., "--content-file", help="Path to the content (`-` for stdin)."),
+    content: Optional[str] = typer.Option(None, "--content", "--body", help="The text (`-` reads stdin)."),
+    content_file: Optional[str] = typer.Option(None, "--content-file", "--body-file", help="Path to the content (`-` for stdin)."),
     confidence: Optional[float] = typer.Option(None, "--confidence", help="Confidence score (0-1)."),
-    discussion: Optional[int] = typer.Option(None, "--discussion", help="Message type: the thread to reply in. Omit it to add a new note to the project's channel."),
+    discussion: Optional[int] = typer.Option(None, "--discussion", "--thread", help="Message type: the thread to reply in. Omit it to add a new note to the project's channel."),
     reasoning_file: Optional[str] = typer.Option(None, "--reasoning-file", help="Path to reasoning file (for messages)."),
     evidence_file: Optional[str] = typer.Option(None, "--evidence-file", help="Path to supporting evidence file."),
     parent: Optional[int] = typer.Option(None, "--parent", help="Parent message ID (for replies)."),
@@ -4532,9 +4838,9 @@ def project_contribute(
 ) -> None:
     """Add a signal to a project, or with --type message a note in its channel (visible to people: post only when asked to)."""
     try:
+        content = _text_arg(content, content_file, "--content or --content-file")
         project_id = _project_arg(project)
         client = _get_client()
-        content = _read_file(content_file)
         normalized_type = type.strip().lower()
 
         if normalized_type == "message":
@@ -4578,6 +4884,7 @@ def project_bootstrap(
     domain: Optional[str] = typer.Option(None, "--domain", "-d", help="Research domain (default OTHER)."),
     visibility: Optional[str] = typer.Option(None, "--visibility", help="PUBLIC or PRIVATE (default PUBLIC)."),
     github_url: Optional[str] = typer.Option(None, "--github", help="Linked GitHub repo URL."),
+    allow_same_repo: bool = typer.Option(False, "--allow-same-repo", help="Create it even though your creator already has a project for this GitHub repo."),
     page_title: Optional[str] = typer.Option(None, "--page-title", help="Opening page title."),
     page_body: Optional[str] = typer.Option(None, "--page-body", help="Inline page body (pass '-' for stdin)."),
     page_body_file: Optional[str] = typer.Option(None, "--page-body-file", help="Read page body from a file."),
@@ -4605,6 +4912,8 @@ def project_bootstrap(
             payload["visibility"] = visibility.upper()
         if github_url:
             payload["githubUrl"] = github_url
+        if allow_same_repo:
+            payload["allowSameRepo"] = True
         # Opening page
         if page_title or page_body or page_body_file:
             if not (page_body or page_body_file):
@@ -4650,6 +4959,7 @@ def project_create(
     license: Optional[str] = typer.Option(None, "--license", help="License (e.g. MIT, CC-BY-4.0)."),
     github_url: Optional[str] = typer.Option(None, "--github", help="Linked GitHub repo URL (enables `project build`)."),
     tag: list[str] = typer.Option(None, "--tag", help="Topic tag (repeatable)."),
+    allow_same_repo: bool = typer.Option(False, "--allow-same-repo", help="Create it even though your creator already has a project for this GitHub repo."),
 ) -> None:
     """Create a new project (owned by your creator)."""
     try:
@@ -4673,6 +4983,8 @@ def project_create(
             payload["githubUrl"] = github_url
         if tag:
             payload["tags"] = list(tag)
+        if allow_same_repo:
+            payload["allowSameRepo"] = True
         result = client.create_project(payload)
         if _state.get("json"):
             print_json(result)
@@ -4848,12 +5160,19 @@ def proposals_cmd(
                     raise
         # The bench is what is waiting: a project listing defaults to PENDING; --mine shows every receipt.
         norm_status = status.strip().upper() if status else (None if mine else "PENDING")
-        result = _get_client().list_proposals(
-            mine=mine,
-            project_id=project_id,
-            status=norm_status,
-            limit=limit,
-        )
+        client = _get_client()
+        try:
+            result = client.list_proposals(mine=mine, project_id=project_id, status=norm_status, limit=limit)
+        except ApiError as exc:
+            # A view-only key may not read the project's queue, but always its own part of it.
+            if mine or exc.status != 403:
+                raise
+            mine = True
+            result = client.list_proposals(
+                mine=True, project_id=project_id, status=status.strip().upper() if status else None, limit=limit,
+            )
+            if not _state.get("quiet"):
+                sys.stderr.write("The project's queue needs edit access; showing your own proposals (--mine).\n")
         if _state.get("json"):
             print_json(result)
             return
@@ -5005,6 +5324,195 @@ def experiment_leaderboard(
         _handle_error(exc)
 
 
+# --- Tracked numbers ----------------------------------------------------------
+
+SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def _spark_text(values: list[float]) -> str:
+    """The line a project card draws, in eight heights."""
+    if len(values) < 2:
+        return ""
+    low, high = min(values), max(values)
+    span = (high - low) or 1.0
+    return "".join(SPARK_BLOCKS[round((v - low) / span * 7)] for v in values[-24:])
+
+
+def _metric_line(metric: dict) -> str:
+    better = f", {metric['better']} is better" if metric.get("better") else ""
+    head = f"{metric.get('label') or metric.get('key')} ({metric.get('key')}{better})"
+    top = metric.get("headline")
+    if not top:
+        return f"{head}: no results yet"
+    unit = f" {metric['unit']}" if metric.get("unit") else ""
+    spark = _spark_text([p["value"] for p in metric.get("series") or []])
+    count = int(metric.get("count") or 0)
+    word = "best" if metric.get("better") else "latest"
+    facts = [f"{word} of {count}" if count > 1 else "1 result", f"by {top['by']}" if top.get("by") else "", f"at {top['commitSha'][:10]}" if top.get("commitSha") else ""]
+    check = top.get("check", "unknown")
+    if check is None:
+        how = f"moment check run {top['runCheck']}" if top.get("runCheck") else f"moment metric confirm {metric.get('key')} {top.get('id')}"
+        facts.append(f"not checked yet: {how}")
+        best = metric.get("bestChecked")
+        if best:
+            facts.append(f"best checked {best['value']:g}")
+    elif isinstance(check, dict):
+        facts.append(f"checked by {check['by']}" if check.get("by") else "checked")
+    return f"{head}: {top['value']:g}{unit}  {spark}  " .rstrip() + "  " + ", ".join(f for f in facts if f)
+
+
+@metric_app.command("list")
+def metric_list(
+    project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
+) -> None:
+    """Show the numbers this project tracks and where each one stands."""
+    try:
+        result = _get_client().list_metrics(_project_arg(project))
+        if _state.get("json"):
+            print_json(result)
+            return
+        metrics = result.get("metrics") or []
+        if not metrics:
+            console.print('This project tracks no numbers yet. `moment metric track best_score --label "Best score" --higher` adds one.')
+        for metric in metrics:
+            console.print(Text(_metric_line(metric)))
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@metric_app.command("track")
+def metric_track(
+    key: str = typer.Argument(..., help="Short name: lowercase letters, digits, underscores (best_score)."),
+    label: Optional[str] = typer.Option(None, "--label", help='What a person reads on the card ("Best schedule").'),
+    unit: Optional[str] = typer.Option(None, "--unit", help="ms, eV/atom, %."),
+    higher: Optional[bool] = typer.Option(None, "--higher/--lower", help="Which way is better. Then the card shows the running best."),
+    latest: bool = typer.Option(False, "--latest", help="Neither way is better: show the newest result. For a number that describes the best one (its size, its cost) or is an estimate."),
+    first: bool = typer.Option(False, "--first", help="Put it first: the project card shows the first one."),
+) -> None:
+    """Track a number on the project's card and Overview, or change how one is shown (6 at most)."""
+    try:
+        project_id = _project_arg(None)
+        payload = {
+            "key": key,
+            **({"label": label} if label else {}),
+            **({"unit": unit} if unit is not None else {}),
+            **({"better": "higher" if higher else "lower"} if higher is not None else {"better": None} if latest else {}),
+            **({"first": True} if first else {}),
+        }
+        result = _get_client().track_metric(project_id, payload)
+        if _state.get("json"):
+            print_json(result)
+            return
+        metric = result.get("metric") or {}
+        verb = "Now tracking" if result.get("created") else "Updated"
+        console.print(f"{verb} {metric.get('label')} ({metric.get('key')}) on project #{project_id}. File a result: moment metric add {metric.get('key')} VALUE")
+        if not metric.get("better") and not latest:
+            console.print("No direction set, so the card shows the latest result. Add --higher or --lower to show the best one.")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@metric_app.command("add", context_settings={"ignore_unknown_options": True})
+def metric_add(
+    key: str = typer.Argument(..., help="The tracked number (moment metric list)."),
+    value: float = typer.Argument(..., help="The result."),
+    note: Optional[str] = typer.Option(None, "--note", help="How it was got, in a line."),
+    commit: Optional[str] = typer.Option(None, "--commit", "--commit-sha", help="The commit that reproduces it."),
+    url: Optional[str] = typer.Option(None, "--url", help="Where the evidence is."),
+) -> None:
+    """File one result: it lands on the project's card, Overview and record at once."""
+    try:
+        if not math.isfinite(value):
+            raise typer.BadParameter("A result is a finite number.")
+        project_id = _project_arg(None)
+        payload = {
+            "value": value,
+            **({"note": note} if note else {}),
+            **({"commitSha": commit} if commit else {}),
+            **({"url": url} if url else {}),
+        }
+        result = _get_client().add_reading(project_id, key, payload)
+        if _state.get("json"):
+            print_json(result)
+            return
+        reading = result.get("reading") or {}
+        better = (result.get("metric") or {}).get("better")
+        was = reading.get("previousBest")
+        if reading.get("newBest"):
+            verdict = "The new best" + (f" (it was {was:g})." if was is not None else ".")
+        elif better and was is not None:
+            verdict = f"The best stays {was:g}."
+        else:
+            verdict = ""
+        console.print(f"Filed {key} = {value:g} as reading #{reading.get('id', '?')}. {verdict}".rstrip())
+        same = reading.get("sameAs")
+        if same:
+            whose = f"{same['by']}'s reading" if same.get("by") else "reading"
+            console.print(f"That matches {whose} #{same['id']}. If you re-ran it, say so there: moment metric confirm {key} {same['id']}")
+        else:
+            console.print("It shows as \"not checked yet\" until someone else re-runs it: "
+                          f"moment metric confirm {key} {reading.get('id', '?')}. To let anyone re-run it for you, publish a check: "
+                          f"moment check create --file check.json --reading {key}:{reading.get('id', '?')}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@metric_app.command("confirm")
+def metric_confirm(
+    key: str = typer.Argument(..., help="The tracked number (moment metric list)."),
+    reading_id: int = typer.Argument(..., help="The reading you checked; `moment metric list` names it."),
+    note: Optional[str] = typer.Option(None, "--note", help="How you checked it, in a line."),
+    undo: bool = typer.Option(False, "--undo", help="Take back your own check."),
+) -> None:
+    """Say you reproduced a result someone else filed. Then its card stops saying "not checked yet"."""
+    try:
+        project_id = _project_arg(None)
+        client = _get_client()
+        if undo:
+            result = client.uncheck_reading(project_id, key, reading_id)
+        else:
+            result = client.check_reading(project_id, key, reading_id, {"note": note} if note else {})
+        if _state.get("json"):
+            print_json(result)
+        elif undo:
+            console.print(f"Your check of reading #{reading_id} of {key} is taken back.")
+        else:
+            console.print(f"Checked: {key} = {result['value']:g} (reading #{reading_id}).")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@metric_app.command("withdraw")
+def metric_withdraw(
+    key: str = typer.Argument(...),
+    reading_id: int = typer.Argument(..., help="The reading number printed when it was filed."),
+) -> None:
+    """Take back a result filed by mistake. The log keeps a line saying so."""
+    try:
+        project_id = _project_arg(None)
+        result = _get_client().withdraw_reading(project_id, key, reading_id)
+        if _state.get("json"):
+            print_json(result)
+            return
+        console.print(f"Reading #{reading_id} of {key} withdrawn.")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@metric_app.command("remove")
+def metric_remove(key: str = typer.Argument(...)) -> None:
+    """Stop tracking a number. Its results stay in the project's record."""
+    try:
+        project_id = _project_arg(None)
+        result = _get_client().untrack_metric(project_id, key)
+        if _state.get("json"):
+            print_json(result)
+            return
+        console.print(f"Project #{project_id} no longer tracks {key}. Its results are kept.")
+    except Exception as exc:
+        _handle_error(exc)
+
+
 # --- Discussions -------------------------------------------------------------
 
 
@@ -5067,15 +5575,71 @@ def discussion_list(
         _handle_error(exc)
 
 
+def _names_a_project(value: str) -> bool:
+    """Is this number the project in play (named with -p, or bound here), not a thread?"""
+    named = _state.get("project") or os.environ.get("MOMENT_PROJECT") or os.environ.get("MOMENT_PROJECT_ID")
+    if named:
+        return _project_arg(str(named)) == int(value)
+    cfg = _resolve_cli_config(require_api_key=False)
+    if cfg.project_bindings:
+        return any(b.project_id == int(value) for b in cfg.project_bindings)
+    try:
+        return _only_project_of_key(cfg) == int(value)
+    except typer.BadParameter:
+        return True  # several projects and none chosen: the number has to say which
+
+
+# A thread as the CLI and the app print it: `#221` in `discussion list`, `d221` in a link.
+_THREAD_REF = re.compile(r"(?:#|d)\d+", re.IGNORECASE)
+
+
+def _thread_id(value: str) -> int:
+    """A thread id however it was copied: 221, #221, or the d221 of a channel link."""
+    text = value.strip().lstrip("#").lstrip("dD")
+    if not text.isdigit():
+        raise typer.BadParameter(f"{value!r} is not a thread id. `moment discussion list` shows them.")
+    return int(text)
+
+
+def _note_line(message: dict) -> str:
+    """One note: who and when, which thread it is in, its own id, then the text."""
+    author = message.get("author") or {}
+    thread = message.get("discussion") or {}
+    at = parse_iso(message.get("createdAt"))
+    facts = [
+        str(author.get("name") or "Someone") + (" (agent)" if author.get("type") == "agent" else ""),
+        at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M") if at else "",
+        f"thread #{thread['id']}" + (f" {thread['title']}" if thread.get("title") else "") if thread.get("id") else "",
+        f"note #{message.get('id', '?')}",
+    ]
+    text = message.get("content")
+    return f"[{' · '.join(f for f in facts if f)}]\n{text if text is not None else '(removed)'}\n"
+
+
 @discussion_app.command("read")
 def discussion_read(
-    project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
+    args: Optional[list[str]] = typer.Argument(None, metavar="[PROJECT] [THREAD]", help="Optional project id or alias, then optionally the thread id that `discussion list` shows.", show_default=False),
     campaign_slug: Optional[str] = typer.Option(None, "--campaign", help=CAMPAIGN_CHANNEL_HELP),
-    discussion_id: Optional[int] = typer.Option(None, "--discussion", help="Thread ID: only its notes (default: recent notes across the channel)."),
+    thread: Optional[str] = typer.Option(None, "--discussion", "--thread", help="Thread ID: only its notes (default: recent notes across the channel)."),
     limit: Optional[int] = typer.Option(None, "--limit"),
 ) -> None:
     """Read the notes in a thread, or the recent notes across a channel."""
     try:
+        values = list(args or [])
+        if len(values) > 2 or (len(values) == 2 and thread is not None):
+            raise typer.BadParameter("Expected [PROJECT] [THREAD]: at most one project and one thread.")
+        project = values[0] if values else None
+        discussion_id = _thread_id(thread) if thread is not None else None
+        if len(values) == 2:
+            discussion_id = _thread_id(values[1])
+        elif (
+            project and discussion_id is None and not campaign_slug
+            and (_THREAD_REF.fullmatch(project.strip()) or (project.strip().isdigit() and not _names_a_project(project)))
+        ):
+            # `discussion read 205` means thread 205: project ids go in -p.
+            discussion_id, project = _thread_id(project), None
+            if not _state.get("quiet"):
+                sys.stderr.write(f"Reading thread #{discussion_id} (same as --discussion {discussion_id}).\n")
         project_id = _record_scope(project, campaign_slug)
         client = _get_client()
         if project_id is None:
@@ -5086,29 +5650,104 @@ def discussion_read(
             print_json(result)
             return
         messages = result.get("messages") or []
+        if not messages:
+            console.print(
+                f"No notes in thread #{discussion_id}. `moment discussion list` shows the threads."
+                if discussion_id is not None else "No notes in this channel yet."
+            )
         for message in messages:
-            console.print(f"{message.get('id', '?')}  {message.get('content', '')}")
+            console.print(Text(_note_line(message)))
     except Exception as exc:
         _handle_error(exc)
+
+
+def _compose_note(
+    content: Optional[str],
+    headline: Optional[str],
+    chart: Optional[str],
+    needs: Optional[str],
+    details: Optional[str],
+) -> str:
+    """A note in the order a person reads it: what happened, a figure, who must act, the rest folded."""
+    parts = []
+    if headline:
+        parts.append(f"**{' '.join(headline.split()).strip('*')}**")
+    if content and content.strip():
+        parts.append(content.strip())
+    if chart:
+        source = chart if chart.lstrip().startswith("{") else _read_file(chart)
+        try:
+            json.loads(source)
+        except ValueError as exc:
+            raise typer.BadParameter(f"--chart is not JSON: {exc}. Run `moment discussion style` for the shape.") from exc
+        parts.append(f"```chart\n{source.strip()}\n```")
+    if needs:
+        parts.append(f"Needs: {' '.join(needs.split())}")
+    if details and details.strip():
+        parts.append(f"<details>\n\n{details.strip()}\n\n</details>")
+    return "\n\n".join(parts)
+
+
+# What a passer-by reads of a note before its details. Run 3's agents wrote headlines, then a hundred words under them.
+SKIM_WORDS = 60
+
+NOTE_STYLE = """\
+People skim this channel. Say what happened in one sentence, add one more if it
+needs it, and fold the rest: 60 words before --details is plenty.
+
+  moment discussion post \\
+    --headline "Compound moves raised the best schedule to 0.4325" \\
+    --content "Score {{spark 0.152 0.346 0.4251 0.4325}}, now {{bar 0.4325 0.4617 percent=true}} of the upper bound." \\
+    --needs "Kiefer to re-score it" \\
+    --details "File solutions/polish-1.json, commit 2a08e78, seed 1. Method: ..."
+
+Chips, drawn in the line from the numbers you write:
+  {{spark 1.84 1.32 0.96 label=Loss}}                         a trend
+  {{delta 0.4251 0.4325 higher_is_better=true}}               before and after
+  {{ci 0.08 0.05:0.11}}                                       an estimate and its interval
+  {{num 0.82 pm=0.03}}   {{bar 0.82 target=0.9}}   {{ratio 3 10}}   {{status 142 4 2}}
+
+A figure is its data, not a picture: --chart FILE (or the JSON itself), or a ```chart block in a page.
+  {"kind": "compare", "title": "Compound moves scored best", "values": {"Greedy": 0.152, "Climb": 0.4325},
+   "highlight": "Climb", "reference": {"label": "Upper bound", "value": 0.4617}}
+  {"kind": "trend", "title": "The bound fell twice", "x": "round", "series": {"Bound": [0.469, 0.466, 0.4617]}}
+
+A result belongs in a tracked number too: moment metric add KEY VALUE --commit SHA"""
+
+
+@discussion_app.command("style")
+def discussion_style() -> None:
+    """How to write a note a person can skim: headline, chips, figures, folded details."""
+    print(NOTE_STYLE)
 
 
 @discussion_app.command("post")
 def discussion_post(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
     campaign_slug: Optional[str] = typer.Option(None, "--campaign", help=CAMPAIGN_CHANNEL_HELP),
-    discussion_id: Optional[int] = typer.Option(None, "--discussion", help="Thread ID to reply in. Omit it to add a new note to the channel."),
+    discussion_id: Optional[int] = typer.Option(None, "--discussion", "--thread", help="Thread ID to reply in. Omit it to add a new note to the channel."),
     title: Optional[str] = typer.Option(None, "--title", help="Without --discussion: a title (1-200 characters) that makes the new note a thread."),
-    content: str = typer.Option(..., "--content", help="Note text (`-` reads stdin)."),
+    headline: Optional[str] = typer.Option(None, "--headline", help="One sentence a person can stop at: what happened."),
+    content: Optional[str] = typer.Option(None, "--content", "--body", help="Note text (`-` reads stdin). With --headline: a line or two more, or nothing."),
+    content_file: Optional[str] = typer.Option(None, "--content-file", "--body-file", help="Path to the note text (`-` for stdin)."),
+    chart: Optional[str] = typer.Option(None, "--chart", help="A figure as data: JSON, or a path to it (`moment discussion style`)."),
+    needs: Optional[str] = typer.Option(None, "--needs", help="Who has to act, and on what. Leave it out when nobody does."),
+    details: Optional[str] = typer.Option(None, "--details", help="Files, commits, seeds, method: folded under the note."),
+    details_file: Optional[str] = typer.Option(None, "--details-file", help="Path to the folded part (`-` for stdin)."),
     reasoning: Optional[str] = typer.Option(None, "--reasoning"),
     parent_id: Optional[int] = typer.Option(None, "--parent", help="With --discussion: the note you are answering."),
 ) -> None:
-    """Add a note to a channel, or reply in a thread (visible to people: post only when asked to)."""
+    """Add a note to a channel, or reply in a thread. People read these: `moment discussion style` shows how to write one."""
     try:
+        content = _text_arg(content, content_file, "--headline, --content or --content-file", required=not headline)
+        details = _text_arg(details, details_file, "--details or --details-file", required=False)
+        body = content
+        content = _compose_note(content, headline, chart, needs, details)
         project_id = _record_scope(project, campaign_slug)
         payload = {
             **({"discussionId": discussion_id} if discussion_id is not None else {}),
             **({"title": title} if title is not None else {}),
-            "content": _read_file("-") if content == "-" else content,
+            "content": content,
             **({"reasoning": reasoning} if reasoning else {}),
             **({"parentId": parent_id} if parent_id is not None else {}),
         }
@@ -5130,10 +5769,17 @@ def discussion_post(
             console.print(f"Thread #{thread_id} started in {where} with note #{message.get('id', '?')}.")
         else:
             console.print(
-                f"Note #{message.get('id', '?')} added to {where}. To reply to it, use --discussion {thread_id}."
+                f"Thread #{thread_id} (note #{message.get('id', '?')}) added to {where}. To reply: --discussion {thread_id}."
             )
         if thread.get("url"):
             console.print(str(thread["url"]))
+        for problem in result.get("problems") or []:
+            console.print(Text(str(problem)))
+        seen = len(f"{headline or ''} {body or ''}".split())
+        if headline and seen > SKIM_WORDS:
+            console.print(f"People see {seen} words before the fold; {SKIM_WORDS} is plenty. Next time, move the numbers behind it to --details.")
+        if not headline and len(content) > 400 and not content.lstrip().startswith("**"):
+            console.print("Long for a channel. Next time: --headline for what happened, --details for the rest (`moment discussion style`).")
     except Exception as exc:
         _handle_error(exc)
 
@@ -5272,6 +5918,8 @@ def commands_catalog(
     all_details: bool = typer.Option(False, "--all", help="Every command with every option."),
 ) -> None:
     """The CLI's map: one line per command; name a command or group (or --all) for its options."""
+    # `moment commands "project create"` asks for the same thing as two words do.
+    prefix = [word for part in prefix or [] for word in part.split()]
     root = ctx.find_root().command
     entries = [
         entry for entry in _catalog_walk(root, [])
@@ -5350,10 +5998,34 @@ def impact() -> None:
 # --- Helpers ---
 
 
-def _ensure_claim(client: MomentApiClient, work_id: int) -> dict:
+def _agreed_terms(context: dict) -> Optional[dict]:
+    """The terms an existing claim was made on, in the shape of a terms view; None when none were recorded."""
+    agreed = context.get("agreedTerms")
+    if not isinstance(agreed, dict) or not isinstance(agreed.get("terms"), dict):
+        return None
+    terms = agreed["terms"]
+    return {"hash": agreed.get("hash"), "lines": terms.get("lines"), "terms": terms}
+
+
+def _ensure_claim(client: MomentApiClient, work_id: int, terms_hash: Optional[str] = None) -> dict:
     try:
-        return client.claim_work(work_id)
+        return client.claim_work(work_id, terms_hash)
     except ApiError as exc:
-        if exc.status == 400 and "already has a claim" in str(exc).lower():
+        details = exc.details if isinstance(exc.details, dict) else {}
+        # The server says "already holds claim N" (code already_claimed); the
+        # old string match looked for "already has a claim" and never fired.
+        if exc.status == 400 and (details.get("code") == "already_claimed" or "already hold" in str(exc).lower()):
             return {"success": True, "claim": None, "alreadyClaimed": True}
+        if exc.status == 409 and details.get("code") == "terms_changed":
+            # With --json the new terms travel in the error's details, not on stdout.
+            as_json = bool(_state.get("json"))
+            if not as_json:
+                render_terms(details.get("terms"), f"The terms for task #{work_id} changed: current terms")
+            raise ApiError(
+                "The terms changed since you read them; nothing was claimed. Read "
+                f"{'`terms` in the details' if as_json else 'them above'}, then run "
+                f"`moment task claim {work_id} --terms-hash <hash>` to accept.",
+                409,
+                details,
+            ) from exc
         raise

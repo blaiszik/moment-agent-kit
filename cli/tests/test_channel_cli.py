@@ -92,7 +92,7 @@ def test_campaign_channel_list_read_and_new_note(tmp_path, monkeypatch):
     posted = runner.invoke(app, [*base, "post", "--campaign", "osi-llm", "--content", "hello all"])
     assert posted.exit_code == 0, posted.output
     assert seen[2][2] == {"content": "hello all"}
-    assert "Note #99 added to the Whole campaign channel of osi-llm. To reply to it, use --discussion 14." in posted.output
+    assert "Thread #14 (note #99) added to the Whole campaign channel of osi-llm. To reply: --discussion 14." in posted.output
     assert "channel?thread=d14" in posted.output
 
     titled = runner.invoke(app, [*base, "post", "--campaign", "osi-llm", "--title", "A plan", "--content", "hello all"])

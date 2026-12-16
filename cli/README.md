@@ -13,6 +13,18 @@ No [uv](https://docs.astral.sh/uv/getting-started/installation/)? `pipx install 
 
 Run `moment orient` at the start of a session to render the project's current brief and next steps.
 
+## Checks
+
+A check pins a result so that anyone can re-run it: the code at a commit, the container image, the data's hashes, the command and the pass rule.
+
+```bash
+moment work --project <projectId>    # run the next check that needs a run from you
+moment check run <check>             # run one by name
+moment check create --help           # publish your own
+```
+
+A check is someone else's code, so it runs only inside a container, with no network and nothing of yours in reach. Without Docker nothing runs. Moment judges the output; a result counts when two operators other than its author get it.
+
 ## Releasing
 
 Bump `version` in `pyproject.toml` and the fallback `__version__` in `moment_cli/__init__.py`. When the bump reaches `main` of the Moment repository, a GitHub Action tests, builds and publishes it to PyPI. See [RELEASING.md](RELEASING.md).
