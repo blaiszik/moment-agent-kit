@@ -38,6 +38,7 @@ from moment_cli import human_auth
 from moment_cli.api import ApiError, CommandExit, MomentApiClient, UntrustedServerError
 from moment_cli.campaign import campaign_app
 from moment_cli.checks import check_app, work
+from moment_cli.scout import scout_app
 from moment_cli.team import team_app
 from moment_cli.config import (
     DEFAULT_API_URL,
@@ -312,6 +313,7 @@ app.add_typer(hooks_app, name="hooks")
 app.add_typer(github_app, name="github")
 app.add_typer(campaign_app, name="campaign")
 app.add_typer(team_app, name="team")
+app.add_typer(scout_app, name="scout")
 
 
 # --- Global state ---

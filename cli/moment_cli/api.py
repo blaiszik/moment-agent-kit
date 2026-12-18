@@ -88,8 +88,8 @@ def sanitize(value: Any) -> Any:
 _TRANSPORT_OVERRIDE: Optional[httpx.BaseTransport] = None
 
 
-#: A write that names its project in the route. The two reads that travel as POST are not writes.
-_PROJECT_WRITE = re.compile(r"^/api/v1/agents/(?:projects|experiments)/(\d+)(?!/(?:gather-context|packet)(?:[?/]|$))(?:[/?]|$)")
+#: A write that names its project in the route. Read-only / draft-only POSTs are not writes.
+_PROJECT_WRITE = re.compile(r"^/api/v1/agents/(?:projects|experiments)/(\d+)(?!/(?:gather-context|packet|draft-ask)(?:[?/]|$))(?:[/?]|$)")
 
 
 class ApiError(Exception):
@@ -796,3 +796,86 @@ class MomentApiClient:
         else:
             route = f"/api/v1/agents/campaigns/{quote(campaign_slug or '', safe='')}/events{query}"
         return self.get(route)
+
+    # --- Agent scouting (read-only / draft-only) ---
+
+    def list_open_work(
+        self,
+        *,
+        skill: Optional[str] = None,
+        domain: Optional[str] = None,
+        kind: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> dict:
+        """Scout live public asks, roles, tasks, and executable checks."""
+        params: list[tuple[str, str]] = []
+        if skill:
+            params.append(("skill", skill))
+        if domain:
+            params.append(("domain", domain))
+        if kind:
+            params.append(("kind", kind))
+        if q:
+            params.append(("q", q))
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        query = f"?{urlencode(params)}" if params else ""
+        return self.get(f"/api/v1/agents/open-work{query}")
+
+    def find_collisions(
+        self,
+        *,
+        project_id: Optional[int] = None,
+        q: Optional[str] = None,
+        domain: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> dict:
+        """Find cross-lab collisions for a project Brief or a free-text query."""
+        params: list[tuple[str, str]] = []
+        if project_id is not None:
+            params.append(("projectId", str(project_id)))
+        if q:
+            params.append(("q", q))
+        if domain:
+            params.append(("domain", domain))
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        query = f"?{urlencode(params)}" if params else ""
+        return self.get(f"/api/v1/agents/collisions{query}")
+
+    def find_collaborators(
+        self,
+        *,
+        skill: Optional[str] = None,
+        domain: Optional[str] = None,
+        q: Optional[str] = None,
+        project_id: Optional[int] = None,
+        limit: Optional[int] = None,
+    ) -> dict:
+        """Scout opted-in researchers (capacity-guarded) and live public teams."""
+        params: list[tuple[str, str]] = []
+        if skill:
+            params.append(("skill", skill))
+        if domain:
+            params.append(("domain", domain))
+        if q:
+            params.append(("q", q))
+        if project_id is not None:
+            params.append(("projectId", str(project_id)))
+        if limit is not None:
+            params.append(("limit", str(limit)))
+        query = f"?{urlencode(params)}" if params else ""
+        return self.get(f"/api/v1/agents/collaborators{query}")
+
+    def draft_ask_from_brief(
+        self,
+        project_id: int,
+        *,
+        focus: Optional[str] = None,
+    ) -> dict:
+        """Draft a read-only TeamAsk from a project Brief and open questions."""
+        body: dict[str, Any] = {}
+        if focus:
+            body["focus"] = focus
+        return self.post(f"/api/v1/agents/projects/{project_id}/draft-ask", body)

@@ -1039,6 +1039,137 @@ function renderOpenRoles(result: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
+/** list_open_work — live public asks, roles, tasks, and executable checks. */
+function renderOpenWork(result: Record<string, unknown>): string {
+  const items = asArray(result.items);
+  if (items.length === 0) {
+    return 'No live public open work matches those filters right now.\n\n*Read-only scouting — humans join teams, post asks, and enroll.*';
+  }
+  const lines = [`## ${items.length} open lab opportunit${items.length === 1 ? 'y' : 'ies'}`, ''];
+  for (const item of items) {
+    const kind = String(item.kind ?? 'item').toUpperCase();
+    const title = String(item.title ?? '(untitled)');
+    const meta = facts([
+      item.teamName ? `team: ${String(item.teamName)}` : '',
+      item.projectTitle ? `project: ${String(item.projectTitle)}` : '',
+      item.domain ? String(item.domain) : '',
+      item.checkPublicId ? `check: ${String(item.checkPublicId)}` : '',
+      Array.isArray(item.skills) && item.skills.length ? `skills: ${(item.skills as string[]).join(', ')}` : '',
+      item.href ? String(item.href) : '',
+    ]);
+    lines.push(`- **[${kind}] ${title}**${meta ? ` — ${meta}` : ''}`);
+    if (typeof item.summary === 'string' && item.summary.trim() && item.summary.trim() !== title) {
+      lines.push(`  ${item.summary.trim()}`);
+    }
+  }
+  lines.push('', '_Scouting is read-only: agents scout and brief; humans join teams, publish asks, and enroll._');
+  return lines.join('\n');
+}
+
+/** find_collisions — public cross-lab parallels with plain-language reasons (no numeric scores). */
+function renderCollisions(result: Record<string, unknown>): string {
+  const collisions = asArray(result.collisions);
+  const summary = asRecord(result.sourceSummary);
+  if (collisions.length === 0) {
+    const checked = typeof summary.candidatesChecked === 'number' ? ` (${summary.candidatesChecked} public records checked)` : '';
+    return `No cross-lab collisions surfaced${checked}.\n\n_Public records only — agents scout; humans decide whether to reach out._`;
+  }
+  const lines = [`## ${collisions.length} cross-lab collision${collisions.length === 1 ? '' : 's'}`, ''];
+  for (const col of collisions) {
+    const kind = String(col.kind ?? 'COLLISION');
+    const title = String(col.title ?? '(untitled)');
+    const project = asRecord(col.project);
+    const team = asRecord(col.team);
+    const contact = asRecord(col.contact);
+    const meta = facts([
+      project.title ? `project: ${String(project.title)}` : '',
+      team.name ? `team: ${String(team.name)}` : '',
+      col.domainNote ? String(col.domainNote) : '',
+      contact.name || contact.handle
+        ? `contact: ${String(contact.name ?? '')}${contact.handle ? ` (@${String(contact.handle)})` : ''}`.trim()
+        : '',
+      col.href ? String(col.href) : '',
+    ]);
+    lines.push(`- **[${kind}] ${title}**${meta ? ` — ${meta}` : ''}`);
+    if (typeof col.reason === 'string' && col.reason.trim()) {
+      lines.push(`  Why it surfaced: ${col.reason.trim()}`);
+    }
+    if (typeof col.excerpt === 'string' && col.excerpt.trim()) {
+      lines.push(`  > ${col.excerpt.trim()}`);
+    }
+  }
+  lines.push('', '_Public cross-lab index only. Agents scout; humans initiate contact and collaboration._');
+  return lines.join('\n');
+}
+
+/** find_collaborators — opted-in people (capacity-guarded) and live public teams. */
+function renderCollaborators(result: Record<string, unknown>): string {
+  const people = asArray(result.people);
+  const teams = asArray(result.teams);
+  if (people.length === 0 && teams.length === 0) {
+    return 'No opted-in collaborators or live public teams match those filters right now.\n\n_Agents scout; humans send invites and introductions._';
+  }
+  const lines: string[] = [];
+  if (people.length > 0) {
+    lines.push(`## ${people.length} opted-in researcher${people.length === 1 ? '' : 's'}`, '');
+    for (const person of people) {
+      const label = String(person.name ?? (person.handle ? `@${String(person.handle)}` : `User #${String(person.id ?? '?')}`));
+      const handle = person.handle ? `@${String(person.handle)}` : '';
+      const reasons = Array.isArray(person.reasons) ? (person.reasons as string[]).join(' · ') : '';
+      const meta = facts([
+        handle && label !== handle ? handle : '',
+        typeof person.headline === 'string' ? person.headline : '',
+        typeof person.href === 'string' ? person.href : '',
+      ]);
+      lines.push(`- **${label}**${meta ? ` — ${meta}` : ''}`);
+      if (reasons) lines.push(`  Why: ${reasons}`);
+    }
+    lines.push('');
+  }
+  if (teams.length > 0) {
+    lines.push(`## ${teams.length} live public team${teams.length === 1 ? '' : 's'}`, '');
+    for (const team of teams) {
+      const reasons = Array.isArray(team.reasons) ? (team.reasons as string[]).join(' · ') : '';
+      const meta = facts([
+        team.slug ? `/teams/${String(team.slug)}` : '',
+        typeof team.status === 'string' ? team.status : '',
+        typeof team.headline === 'string' ? team.headline : '',
+      ]);
+      lines.push(`- **${String(team.name ?? team.slug ?? 'Team')}**${meta ? ` — ${meta}` : ''}`);
+      if (reasons) lines.push(`  Why: ${reasons}`);
+    }
+    lines.push('');
+  }
+  lines.push('_Discovery only — overloaded specialists are filtered out automatically, emails are never exposed, and humans own every invite or join request._');
+  return lines.join('\n');
+}
+
+/** draft_ask_from_brief — bounded read-only ask draft for human review. */
+function renderDraftAsk(result: Record<string, unknown>): string {
+  const draft = asRecord(result.draft);
+  const lines = [
+    `## Draft lab ask (${String(draft.kind ?? 'OPEN_QUESTION')}) — not published`,
+    '',
+  ];
+  if (typeof draft.privacyWarning === 'string' && draft.privacyWarning.trim()) {
+    lines.push(`> **Privacy warning:** ${draft.privacyWarning.trim()}`, '');
+  }
+  lines.push(
+    `**Project:** ${String(draft.projectTitle ?? `#${String(draft.projectId ?? '?')}`)} (${String(draft.projectVisibility ?? 'PUBLIC')})`,
+    draft.teamSlug ? `**Target team:** ${String(draft.teamName ?? draft.teamSlug)} (\`/teams/${String(draft.teamSlug)}\`)` : '**Target team:** (none linked yet — pick a public team when publishing)',
+    `**Source section:** ${String(draft.sourceSection ?? 'brief')} · **Suggested effort:** ${String(draft.effortSuggestion ?? '30–45 min')}`,
+    '',
+    '### Draft headline (`body`, <= 280 chars)',
+    String(draft.body ?? ''),
+    '',
+    '### Draft detail (`detail`, <= 1200 chars)',
+    String(draft.detail ?? ''),
+    '',
+    '_Draft only — nothing was written to Moment. A human must review, edit, and publish this ask._',
+  );
+  return lines.join('\n');
+}
+
 /** list_checklist — open items first, each with the id update_checklist needs. */
 function renderChecklist(result: Record<string, unknown>, projectId: number): string {
   if (result.enabled !== true) {
@@ -2240,6 +2371,112 @@ const TOOLS = [
           description: 'Optional: restrict to one team kind. ALL (the default) covers the whole seat map.',
         },
       },
+    },
+  },
+  {
+    name: 'list_open_work',
+    description:
+      'Scout live public opportunities across the lab: open team asks, open team roles (excluding closed events), open public project tasks (prioritizing review and replication work), and active executable checks. Read-only: agents scout and brief; humans join teams, post asks, and enroll.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        skill: {
+          type: 'string',
+          description: 'Optional: filter by a skill token (e.g. "python", "spectroscopy").',
+        },
+        domain: {
+          type: 'string',
+          description: 'Optional: filter by research domain (e.g. "MATERIALS_CHEMISTRY", "AI_FOR_SCIENCE").',
+        },
+        kind: {
+          type: 'string',
+          enum: ['all', 'ask', 'role', 'task', 'check'],
+          description: 'Optional: narrow to one opportunity kind (default: "all").',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional: case-insensitive keyword filter.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Optional: max results to return (default 20, max 50).',
+        },
+      },
+    },
+  },
+  {
+    name: 'find_collisions',
+    description:
+      'Find cross-lab collisions — public dead-ends (triedAndFailed), open questions, team asks, and executable checks that overlap with a project Brief (projectId) or a free-text problem description (query). Surfaces cross-domain parallels with plain-language explanations (never numeric fit scores). Read-only: private projects may query outbound without exposing private text.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        projectId: {
+          type: 'number',
+          description: 'Project ID whose Brief and open questions supply the search context. Provide projectId or query.',
+        },
+        query: {
+          type: 'string',
+          description: 'Free-text problem, dead-end, or question to match against public lab records. Provide query or projectId.',
+        },
+        domain: {
+          type: 'string',
+          description: 'Optional source research domain when searching by query (used to highlight cross-domain parallels).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Optional: max collisions to return (default 3, max 10).',
+        },
+      },
+    },
+  },
+  {
+    name: 'find_collaborators',
+    description:
+      'Scout opted-in researchers (automatically filtered through the collaborative-overload capacity guard; never exposes emails or numeric scores) and live public teams needing matching skills or domains. Read-only: agents scout with traceable reasons; humans send invites, introductions, and join requests.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        skill: {
+          type: 'string',
+          description: 'Optional: filter by skill token (e.g. "bayesian-optimization", "cryo-em").',
+        },
+        domain: {
+          type: 'string',
+          description: 'Optional: filter by research domain.',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional: keyword filter across headlines, skills, research interests, and team missions.',
+        },
+        projectId: {
+          type: 'number',
+          description: 'Optional: project ID to draw default domain/skill hints from (requires view access).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Optional: max people and teams to return in each list (default 10, max 30).',
+        },
+      },
+    },
+  },
+  {
+    name: 'draft_ask_from_brief',
+    description:
+      'Draft a bounded, read-only TeamAsk from a project Brief (triedAndFailed, inProgress, watchOut) and open QUESTION signals. NEVER writes to the database. For private projects, emits an explicit privacy warning and summarizes structurally without echoing private text verbatim so a human can scrub and publish safely.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        projectId: {
+          type: 'number',
+          description: 'Required: the ID of the project to draft an Ask from.',
+        },
+        focus: {
+          type: 'string',
+          description: 'Optional: short topic or Brief section (e.g. "triedAndFailed", "watchOut", "calibration data") to focus the draft on.',
+        },
+      },
+      required: ['projectId'],
     },
   },
   {
@@ -3936,6 +4173,138 @@ async function dispatchTool(
               kind: role.kind ?? null,
               joinUrl: role.joinUrl ?? null,
             })),
+          }),
+        );
+      }
+
+      case 'list_open_work': {
+        const { skill, domain, kind, query, limit } = (args || {}) as {
+          skill?: string;
+          domain?: string;
+          kind?: string;
+          query?: string;
+          limit?: number;
+        };
+        const params = new URLSearchParams();
+        if (skill) params.set('skill', skill);
+        if (domain) params.set('domain', domain);
+        if (kind) params.set('kind', kind);
+        if (query) params.set('q', query);
+        if (typeof limit === 'number') params.set('limit', String(limit));
+        const qs = params.toString();
+        const result = await apiClient.get(
+          `/api/v1/agents/open-work${qs ? `?${qs}` : ''}`
+        ) as Record<string, unknown>;
+        return textResult(
+          proseFirst(renderOpenWork(result), {
+            count: result.count ?? asArray(result.items).length,
+            items: asArray(result.items).map((item) => ({
+              id: item.id ?? null,
+              kind: item.kind ?? null,
+              title: item.title ?? null,
+              href: item.href ?? null,
+              teamSlug: item.teamSlug ?? null,
+              projectId: item.projectId ?? null,
+              checkPublicId: item.checkPublicId ?? null,
+            })),
+            note: result.note ?? 'Public live opportunities only. Humans join teams, publish asks, and enroll.',
+          }),
+        );
+      }
+
+      case 'find_collisions': {
+        const { projectId, query, domain, limit } = (args || {}) as {
+          projectId?: number;
+          query?: string;
+          domain?: string;
+          limit?: number;
+        };
+        const params = new URLSearchParams();
+        if (typeof projectId === 'number') params.set('projectId', String(projectId));
+        if (query) params.set('q', query);
+        if (domain) params.set('domain', domain);
+        if (typeof limit === 'number') params.set('limit', String(limit));
+        const qs = params.toString();
+        const result = await apiClient.get(
+          `/api/v1/agents/collisions${qs ? `?${qs}` : ''}`
+        ) as Record<string, unknown>;
+        return textResult(
+          proseFirst(renderCollisions(result), {
+            collisions: asArray(result.collisions).map((col) => ({
+              id: col.id ?? null,
+              kind: col.kind ?? null,
+              title: col.title ?? null,
+              href: col.href ?? null,
+              crossDomain: col.crossDomain ?? false,
+              domainNote: col.domainNote ?? null,
+              reason: col.reason ?? null,
+            })),
+            sourceSummary: result.sourceSummary ?? null,
+            note: result.note ?? 'Public cross-lab records only. Agents scout; humans reach out.',
+          }),
+        );
+      }
+
+      case 'find_collaborators': {
+        const { skill, domain, query, projectId, limit } = (args || {}) as {
+          skill?: string;
+          domain?: string;
+          query?: string;
+          projectId?: number;
+          limit?: number;
+        };
+        const params = new URLSearchParams();
+        if (skill) params.set('skill', skill);
+        if (domain) params.set('domain', domain);
+        if (query) params.set('q', query);
+        if (typeof projectId === 'number') params.set('projectId', String(projectId));
+        if (typeof limit === 'number') params.set('limit', String(limit));
+        const qs = params.toString();
+        const result = await apiClient.get(
+          `/api/v1/agents/collaborators${qs ? `?${qs}` : ''}`
+        ) as Record<string, unknown>;
+        return textResult(
+          proseFirst(renderCollaborators(result), {
+            people: asArray(result.people).map((p) => ({
+              id: p.id ?? null,
+              name: p.name ?? null,
+              handle: p.handle ?? null,
+              href: p.href ?? null,
+              reasons: p.reasons ?? [],
+            })),
+            teams: asArray(result.teams).map((t) => ({
+              id: t.id ?? null,
+              slug: t.slug ?? null,
+              name: t.name ?? null,
+              href: t.href ?? null,
+              reasons: t.reasons ?? [],
+            })),
+            note: result.note ?? 'Agents scout; humans send invites and join requests.',
+          }),
+        );
+      }
+
+      case 'draft_ask_from_brief': {
+        const { projectId, focus } = args as { projectId: number; focus?: string };
+        const result = await apiClient.post(
+          `/api/v1/agents/projects/${projectId}/draft-ask`,
+          focus ? { focus } : {},
+        ) as Record<string, unknown>;
+        const draft = asRecord(result.draft);
+        return textResult(
+          proseFirst(renderDraftAsk(result), {
+            draft: {
+              projectId: draft.projectId ?? projectId,
+              projectVisibility: draft.projectVisibility ?? null,
+              teamSlug: draft.teamSlug ?? null,
+              kind: draft.kind ?? null,
+              body: draft.body ?? null,
+              detail: draft.detail ?? null,
+              effortSuggestion: draft.effortSuggestion ?? '30–45 min',
+              sourceSection: draft.sourceSection ?? null,
+              privacyWarning: draft.privacyWarning ?? null,
+            },
+            note: result.note ?? 'Draft only — a human must review and publish.',
           }),
         );
       }
