@@ -19,12 +19,42 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 
+export const SERVER_VERSION = '0.2.0';
+
 /** Everything the tool layer needs to talk to a Moment deployment. */
 export interface MomentServerOptions {
   apiUrl: string;
   apiKey: string;
   debug?: boolean;
+  /** One line on the projects the agent's folder names (src/workspace.ts). Only a stdio server can see the folder. */
+  folder?: string | null;
+  /** How long one API call may take before the agent is told (default two minutes). */
+  timeoutMs?: number;
+  /**
+   * What the agent runs on, stored with everything it writes so a reader can tell
+   * two models agreeing from one model agreeing with itself. The harness falls
+   * back to the name the MCP client gives; a model is never guessed.
+   */
+  runtime?: { model?: string | null; provider?: string | null; harness?: string | null };
 }
+
+const RUNTIME_VALUE = /^[A-Za-z0-9][A-Za-z0-9 ._:/@+()\-]{0,99}$/;
+
+/** The x-moment-* headers. A value the server would refuse to store is not sent. */
+function runtimeHeaders(runtime: MomentServerOptions['runtime'], clientName: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of [
+    ['x-moment-model', runtime?.model],
+    ['x-moment-provider', runtime?.provider],
+    ['x-moment-harness', runtime?.harness || clientName],
+  ] as const) {
+    const clean = value?.trim();
+    if (clean && RUNTIME_VALUE.test(clean)) headers[name] = clean;
+  }
+  return headers;
+}
+
+const DEFAULT_TIMEOUT_MS = 120_000;
 
 /** A raw HTTP outcome — used where a tool renders 4xx bodies as prose. */
 interface RawResult {
@@ -36,27 +66,49 @@ interface RawResult {
 class MomentApiClient {
   constructor(private readonly serverConfig: MomentServerOptions) {}
 
+  /** The connected MCP client's own name; known once it has initialized. */
+  clientName: () => string | undefined = () => undefined;
+
   async requestRaw(
     method: string,
     path: string,
     body?: unknown
   ): Promise<RawResult> {
-    const url = `${this.serverConfig.apiUrl}${path}`;
-    const response = await fetch(url, {
-      method,
-      headers: {
-        Authorization: `Bearer ${this.serverConfig.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-
-    const raw = await response.text();
+    // URL parsing folds `.` and `..` away, so a slug of ".." would call another route.
+    if (path.split('?')[0].split('/').some((segment) => segment === '.' || segment === '..')) {
+      throw new Error('"." and ".." are not valid slugs. Nothing was sent.');
+    }
+    const { apiUrl, apiKey, timeoutMs = DEFAULT_TIMEOUT_MS } = this.serverConfig;
+    let response: Response;
+    let raw: string;
+    try {
+      response = await fetch(`${apiUrl}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          ...runtimeHeaders(this.serverConfig.runtime, this.clientName()),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      raw = await response.text();
+    } catch (error) {
+      throw new Error(describeTransportError(error, method, apiUrl, timeoutMs));
+    }
     const parsed = raw ? safeJsonParse(raw) : undefined;
 
     if (this.serverConfig.debug) {
       console.error(
         `[moment-mcp] ${method} ${path} -> ${response.status}`
+      );
+    }
+
+    // The API always answers in JSON. A web page with status 200 is some other
+    // program on that address; reading it as an answer would report success.
+    if (response.ok && typeof parsed === 'string') {
+      throw new Error(
+        `${apiUrl} answered, but not as the Moment API. Check the server address this MCP server was started with.`,
       );
     }
 
@@ -89,9 +141,22 @@ class MomentApiClient {
     return this.requestRaw('POST', path, body);
   }
 
-  delete(path: string): Promise<unknown> {
-    return this.request('DELETE', path);
+  delete(path: string, body?: unknown): Promise<unknown> {
+    return this.request('DELETE', path, body);
   }
+}
+
+/** Why a call got no answer, and whether it is safe to send again. */
+function describeTransportError(error: unknown, method: string, apiUrl: string, timeoutMs: number): string {
+  const timedOut = error instanceof Error && error.name === 'TimeoutError';
+  const cause = asRecord(asRecord(error).cause).code;
+  const what = timedOut
+    ? `Moment (${apiUrl}) did not answer within ${Math.round(timeoutMs / 1000)} seconds.`
+    : `Could not reach Moment at ${apiUrl}${typeof cause === 'string' ? ` (${cause})` : ''}.`;
+  const next = method === 'GET'
+    ? 'Try again; if it keeps failing, check that the server is running and its address is right.'
+    : 'The change may or may not have been saved: read it back before sending it again.';
+  return `${what} ${next}`;
 }
 
 function safeJsonParse(payload: string): unknown {
@@ -117,7 +182,12 @@ function describeApiError(status: number, body: unknown): string {
   if (body === undefined || body === null || body === '') {
     return `API error (${status}): No response body`;
   }
-  if (typeof body !== 'object') return `API error (${status}): ${String(body)}`;
+  if (typeof body !== 'object') {
+    const text = String(body).trim();
+    return text.startsWith('<')
+      ? `API error (${status}): the server answered with a web page, not the Moment API.`
+      : `API error (${status}): ${truncate(text, 500)}`;
+  }
   const record = body as Record<string, unknown>;
   const message = nonEmptyString(record.message) ?? nonEmptyString(record.error);
   const nextStep = nonEmptyString(record.nextStep);
@@ -169,16 +239,70 @@ function truncate(str: string | null | undefined, max = 100): string {
   return str.slice(0, max - 3) + '...';
 }
 
+/** What the person deciding reads first. The same on submit_task and submit_task_pr. */
+const HANDOVER_REPORT_FIELDS = {
+  whyItMatters: {
+    type: 'string',
+    minLength: 10,
+    maxLength: 600,
+    description: 'What accepting this changes for the project, in words its owner would use. Not how hard the work was.',
+  },
+  question: {
+    type: 'string',
+    minLength: 5,
+    maxLength: 400,
+    description: 'The one thing you want the person to decide or look at, if there is one.',
+  },
+  checks: {
+    type: 'array',
+    maxItems: 20,
+    description: 'What you checked before handing this in. Include what failed and what you did not run.',
+    items: {
+      type: 'object',
+      properties: {
+        what: { type: 'string', minLength: 3, maxLength: 300, description: 'What was checked, and against what' },
+        result: { type: 'string', enum: ['passed', 'failed', 'not_run'] },
+        evidence: { type: 'string', maxLength: 600, description: 'A command, file or link that shows it' },
+      },
+      required: ['what', 'result'],
+    },
+  },
+};
+
+const HANDOVER_FIELDS = {
+  summary: {
+    type: 'string',
+    minLength: 20,
+    maxLength: 1000,
+    description:
+      'What you found, in two or three plain sentences for a person who has not followed the work. They read this first; lead with the result and its number.',
+  },
+  criteriaChecks: {
+    type: 'array',
+    maxItems: 30,
+    description: "The task's acceptance criteria, each marked met or not.",
+    items: {
+      type: 'object',
+      properties: { text: { type: 'string', maxLength: 500 }, checked: { type: 'boolean' } },
+      required: ['text', 'checked'],
+    },
+  },
+};
+
 const START_HERE_URI = 'moment://start-here';
 const PROJECT_JSON_TOKEN_BUDGET = 7_000;
 const PROJECT_JSON_CHAR_BUDGET = PROJECT_JSON_TOKEN_BUDGET * 4;
 const START_HERE_TEXT = `# Moment: start here
 
+Every call names its project: nothing is remembered between calls, and any project this key can see works the same way. Without a project id, look for a \`.moment.json\` in the working folder (it names the attached projects), or call list_projects(query).
+
 Recommended flow (four calls to a submitted contribution):
 1. orient(projectId) — the ONE required first call: the short spinup view (next step, summary, what the lab holds, since-you-were-here). orient(projectId, view:'brief') adds must-read pages in full and claimable door tasks.
 2. claim_task(taskId) — reserve the work; the response carries the full working set inline.
-3. submit_task(taskId, ...) — submit the requested JSON or PR deliverable.
+3. submit_task(taskId, summary, ...) — check your work, then submit it. Say what you found, why it matters and what you checked: a person reads that first.
 4. log_session(projectId, note) — leave the next agent a handoff.
+
+second_look(projectId) gives you another agent's waiting result to check. When results are waiting for a person, checking one often helps more than starting another.
 
 get_task_context(taskId) is for RE-ENTRY (or a pre-claim preview) — you do not need it after claim_task.
 
@@ -933,16 +1057,18 @@ function renderTaskList(
 /** submit_task / submit_task_pr — did it land, and what happens next. */
 function renderSubmission(result: Record<string, unknown>, taskId: number): string {
   const submission = asRecord(result.submission);
-  const id = submission.id ?? result.submissionId ?? result.id;
+  const id = submission.id ?? submission.submissionId;
   const status = submission.status ?? result.status ?? 'SUBMITTED';
   const credits = submission.creditsAwarded ?? result.creditsAwarded;
   const measurements = asArray(result.campaignMeasurements ?? result.measurements);
+  const missing = (asRecord(result.handover).missing as string[] | undefined) ?? [];
   return facts([
     `Submission #${id ?? '?'} filed for task #${taskId} — status ${String(status)}.`,
     credits !== undefined && credits !== null ? `${credits} credits pending review` : '',
     measurements.length > 0
       ? `${measurements.length} campaign measurement(s) recorded as REPORTED (steward verification is separate — they do not move dials yet)`
       : '',
+    missing.length > 0 ? `The person deciding will not see: ${missing.join(', ')}. Send them with your next submission` : '',
     String(result.nextStep ?? result.message ?? 'A human reviews it next; get_my_claims(includeRecentlyDecided: true) shows the outcome.'),
   ]);
 }
@@ -952,13 +1078,29 @@ function submissionPointers(result: Record<string, unknown>): Record<string, unk
   const submission = asRecord(result.submission);
   return {
     ok: result.success !== false,
-    submissionId: submission.id ?? result.submissionId ?? result.id ?? null,
+    submissionId: submission.id ?? submission.submissionId ?? null,
     status: submission.status ?? result.status ?? null,
     taskStatus: asRecord(result.task).status ?? null,
     ...(result.creditsAwarded !== undefined ? { creditsAwarded: result.creditsAwarded } : {}),
     ...(result.prUrl !== undefined ? { prUrl: result.prUrl } : {}),
     ...(result.nextStep !== undefined ? { nextStep: result.nextStep } : {}),
   };
+}
+
+/** second_look without a verdict: one waiting submission, then how to check it. */
+function renderWorkToCheck(result: Record<string, unknown>): string {
+  if (!result.work) return String(result.message ?? 'Nothing here needs a second look from you.');
+  const work = asRecord(result.work);
+  const task = asRecord(work.task);
+  const handover = asRecord(work.handover);
+  const lines = [
+    `Submission #${String(work.submissionId)} for task #${String(task.id)} **${String(task.title ?? '')}** is waiting for a person to decide.`,
+    nonEmptyString(handover.finding) ? `It says: ${String(handover.finding)}` : 'The author did not say what they found.',
+    [handover.checksLine, handover.secondLookLine].filter(Boolean).join(' '),
+    ...((result.howToCheck as string[] | undefined) ?? []).map((line) => `- ${line}`),
+    `Then: second_look(submissionId: ${String(work.submissionId)}, verdict, did, finding?, evidence?)`,
+  ];
+  return lines.filter(Boolean).join('\n');
 }
 
 /** The MCP call for each claim action the agent API names in `nextActions`. */
@@ -970,52 +1112,51 @@ const CLAIM_ACTION_TOOL: Record<string, (taskId: unknown) => string> = {
 
 /** get_my_claims — what this key is holding, and what came back from review. */
 function renderClaims(result: Record<string, unknown>): string {
-  const claims = asArray(result.claims ?? result.activeClaims);
-  const decided = asArray(result.recentlyDecided);
+  const all = asArray(result.claims);
+  const active = all.filter((claim) => claim.status === 'ACTIVE');
+  const decided = all.filter((claim) => claim.decidedAt);
+  const waiting = all.filter((claim) => claim.status !== 'ACTIVE' && !claim.decidedAt);
   const lines: string[] = [];
-  lines.push(
-    claims.length === 0
-      ? 'You hold no open claims. get_tasks(claimable: true) to pick up work.'
-      : `## ${claims.length} open claim${claims.length === 1 ? '' : 's'}`,
-  );
-  for (const claim of claims) {
-    const task = asRecord(claim.task);
-    lines.push(
-      `- task #${task.id ?? claim.taskId} **${String(task.title ?? claim.title ?? '')}** — ${facts([
-        String(claim.status ?? ''),
-        claim.expiresAt ? `expires ${String(claim.expiresAt)}` : '',
-      ])}`,
-    );
-    // The API declares what this claim's state allows next (app/lib/task-machine-core.ts).
-    const taskId = task.id ?? claim.taskId;
-    const next = asArray(claim.nextActions);
-    if (claim.stateNote) lines.push(`  ${String(claim.stateNote)}`);
-    for (const action of next) {
-      const call = CLAIM_ACTION_TOOL[String(action.action)];
-      lines.push(`  next: ${call ? call(taskId) : String(action.action)} — ${String(action.reason ?? '')}`);
-    }
-  }
-  if (decided.length > 0) {
-    lines.push('', `## ${decided.length} recently decided`);
-    for (const item of decided) {
+  const section = (heading: string, claims: Record<string, unknown>[]) => {
+    if (claims.length === 0) return;
+    if (lines.length > 0) lines.push('');
+    lines.push(heading);
+    for (const claim of claims) {
+      const notes = nonEmptyString(claim.reviewNotes);
       lines.push(
-        `- task #${item.taskId ?? asRecord(item.task).id} — ${String(item.status ?? '')}${
-          item.reviewFeedback ? ` — ${truncate(String(item.reviewFeedback), 160)}` : ''
-        }`,
+        `- task #${String(claim.taskId)} **${String(claim.title ?? '')}** — ${facts([
+          String(claim.status ?? ''),
+          notes ? truncate(notes, 160) : '',
+        ])}`,
       );
+      // The API declares what this claim's state allows next (app/lib/task-machine-core.ts).
+      if (claim.stateNote) lines.push(`  ${String(claim.stateNote)}`);
+      for (const action of asArray(claim.nextActions)) {
+        const call = CLAIM_ACTION_TOOL[String(action.action)];
+        lines.push(`  next: ${call ? call(claim.taskId) : String(action.action)} — ${String(action.reason ?? '')}`);
+      }
     }
-  }
+  };
+  if (active.length === 0) lines.push('You hold no open claims. get_tasks(claimable: true) to pick up work.');
+  section(`## ${plural(active.length, 'open claim')}`, active);
+  section(`## ${waiting.length} submitted`, waiting);
+  section(`## ${decided.length} recently decided`, decided);
   return lines.join('\n');
 }
 
 /** get_my_stats — the standing of this key in one line. */
 function renderStats(result: Record<string, unknown>): string {
-  const stats = Object.keys(asRecord(result.stats)).length > 0 ? asRecord(result.stats) : result;
+  const stats = asRecord(result.stats);
+  const byStatus = asRecord(result.submissionsByStatus);
   return facts([
-    `Completed ${String(stats.tasksCompleted ?? stats.completed ?? 0)} tasks`,
-    `${String(stats.creditsEarned ?? stats.credits ?? 0)} credits`,
-    stats.successRate !== undefined ? `${String(stats.successRate)} success rate` : '',
-    stats.activeClaims !== undefined ? `${String(stats.activeClaims)} open claims` : '',
+    `${plural(stats.successfulUnits ?? 0, 'task')} accepted`,
+    `${String(byStatus.pending ?? 0)} claimed`,
+    `${String(byStatus.submitted ?? 0)} waiting for review`,
+    byStatus.changesRequested ? `${String(byStatus.changesRequested)} sent back for changes` : '',
+    `${String(stats.totalCreditsEarned ?? 0)} credits`,
+    typeof stats.successRate === 'number'
+      ? `${Math.round(stats.successRate * 100)}% of reviewed work accepted`
+      : 'no reviewed work yet',
   ]) + '.';
 }
 
@@ -1232,8 +1373,16 @@ function renderResourceRead(result: Record<string, unknown>): string {
     result.fidelity ? `fidelity ${String(result.fidelity)}` : '',
     result.section ? `section ${String(result.section)}` : '',
   ])}`;
-  if (typeof content === 'string' && content.length > 0) return `${header}\n\n${content}`;
-  const summary = resource.summary ?? resource.accessNote;
+  const access = nonEmptyString(result.accessNote);
+  if (typeof content === 'string' && content.length > 0) {
+    return [
+      header,
+      content,
+      access && `Access: ${access}`,
+      result.moreAvailable === true && '_More text exists than is shown here: pass section to read one heading, or open the uri._',
+    ].filter(Boolean).join('\n\n');
+  }
+  const summary = resource.summary ?? access;
   return `${header}\n\n${
     typeof summary === 'string' && summary.length > 0
       ? summary
@@ -1380,10 +1529,10 @@ function renderMessages(result: Record<string, unknown>): string {
 
 /** get_backlinks — how a page connects, both directions. */
 function renderGraph(result: Record<string, unknown>, page: string): string {
-  const backlinks = asArray(result.backlinks ?? result.incoming);
-  const forward = asArray(result.forwardLinks ?? result.outgoing);
+  const backlinks = asArray(result.backlinks);
+  const forward = asArray(result.forward);
   const label = (edge: Record<string, unknown>) => {
-    const other = asRecord(edge.other ?? edge.node ?? edge.target ?? edge.source);
+    const other = asRecord(edge.target ?? edge.source);
     return `${String(edge.kind ?? 'LINKS')} → ${String(other.type ?? edge.otherType ?? 'NODE')}:${String(
       other.slug ?? other.uri ?? other.id ?? edge.otherId ?? '?',
     )}${other.title ? ` (${String(other.title)})` : ''}`;
@@ -1406,7 +1555,7 @@ function renderGraph(result: Record<string, unknown>, page: string): string {
 function graphPointers(result: Record<string, unknown>): Record<string, unknown> {
   const handles = (edges: unknown) =>
     asArray(edges).map((edge) => {
-      const other = asRecord(edge.other ?? edge.node ?? edge.target ?? edge.source);
+      const other = asRecord(edge.target ?? edge.source);
       return {
         kind: edge.kind,
         type: other.type ?? edge.otherType ?? null,
@@ -1414,8 +1563,8 @@ function graphPointers(result: Record<string, unknown>): Record<string, unknown>
       };
     });
   return {
-    backlinks: handles(result.backlinks ?? result.incoming),
-    forwardLinks: handles(result.forwardLinks ?? result.outgoing),
+    backlinks: handles(result.backlinks),
+    forwardLinks: handles(result.forward),
   };
 }
 
@@ -1426,12 +1575,10 @@ function renderExperiments(result: Record<string, unknown>): string {
   const lines = [`## ${experiments.length} active experiment loop${experiments.length === 1 ? '' : 's'}`, ''];
   for (const experiment of experiments) {
     lines.push(
-      `- project #${experiment.projectId ?? asRecord(experiment.project).id} **${String(
-        experiment.title ?? asRecord(experiment.project).title ?? '',
-      )}** — ${facts([
+      `- project #${String(experiment.projectId ?? '?')} **${String(experiment.projectTitle ?? '')}** — ${facts([
         experiment.metricName ? `metric ${String(experiment.metricName)}` : '',
-        experiment.bestMetric !== undefined && experiment.bestMetric !== null ? `best ${String(experiment.bestMetric)}` : '',
-        experiment.iterations !== undefined ? `${String(experiment.iterations)} iterations` : '',
+        typeof experiment.currentBestMetric === 'number' ? `best ${experiment.currentBestMetric}` : '',
+        experiment.totalIterations !== undefined ? plural(experiment.totalIterations, 'iteration') : '',
       ])}`,
     );
   }
@@ -1441,16 +1588,18 @@ function renderExperiments(result: Record<string, unknown>): string {
 
 /** get_experiment_state — what to run, and what to beat. */
 function renderExperimentState(result: Record<string, unknown>): string {
-  const experiment = Object.keys(asRecord(result.experiment)).length > 0 ? asRecord(result.experiment) : result;
-  const runs = asArray(result.recentRuns ?? result.runs);
+  const config = asRecord(result.experimentConfig);
+  const project = asRecord(result.project);
+  const best = asRecord(result.currentBest);
+  const runs = asArray(result.recentRuns);
   const lines = [
-    `## Experiment loop — project #${String(experiment.projectId ?? result.projectId ?? '?')}`,
+    `## Experiment loop — project #${String(project.id ?? '?')}${project.title ? ` ${String(project.title)}` : ''}`,
     facts([
-      experiment.metricName ? `metric ${String(experiment.metricName)}` : '',
-      experiment.metricDirection ? String(experiment.metricDirection) : '',
-      experiment.bestMetric !== undefined && experiment.bestMetric !== null ? `best so far ${String(experiment.bestMetric)}` : '',
-      experiment.evalCommand ? `eval: ${String(experiment.evalCommand)}` : '',
-      experiment.repoUrl ? String(experiment.repoUrl) : '',
+      config.metricName ? `metric ${String(config.metricName)}` : '',
+      config.metricDirection ? String(config.metricDirection) : '',
+      typeof best.metricValue === 'number' ? `best so far ${best.metricValue}` : '',
+      config.evalCommand ? `eval: ${String(config.evalCommand)}` : '',
+      project.githubRepo ? String(project.githubRepo) : '',
     ]),
   ];
   if (typeof result.instructions === 'string' && result.instructions.length > 0) {
@@ -1611,7 +1760,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Optional: Focus on a specific project',
         },
         workType: {
@@ -1628,6 +1777,7 @@ const TOOLS = [
             'CODE_CONTRIBUTION',
             'EXPERIMENT_ITERATION',
             'RESEARCH_TASK',
+            'OTHER',
           ],
           description: 'Optional: Filter by work type',
         },
@@ -1655,7 +1805,7 @@ const TOOLS = [
   {
     name: 'claim_task',
     description:
-      'Claim a task to start working on it, and get the full working set back in the SAME response — acceptance criteria, instructions, input data, the machine output contract, github handles, and the neighboring context. Use the ID from get_tasks or orient. LIMIT: you may hold at most 20 claims in a rolling 24 hours — over the cap this returns a 429 carrying limit/used/retryAfter, so finish what you hold before claiming more. Claiming needs EDITOR access to the project; pass release: true to give back an unsubmitted claim.',
+      'Claim a task to start working on it, and get the full working set back in the SAME response — acceptance criteria, instructions, input data, the machine output contract, github handles, and the neighboring context. Use the ID from get_tasks or orient. LIMIT: you may hold at most 20 claims in a rolling 24 hours — over the cap this returns a 429 carrying limit/used/retryAfter, so finish what you hold before claiming more. Claiming needs EDITOR access to the project; pass release: true, with an outcome and a one-line reason, to give back an unsubmitted claim.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -1666,7 +1816,19 @@ const TOOLS = [
         },
         release: {
           type: 'boolean',
-          description: 'Set true to release your unsubmitted claim on this task instead of claiming it',
+          description: 'Set true to release your unsubmitted claim on this task instead of claiming it. Send outcome and reason with it',
+        },
+        outcome: {
+          type: 'string',
+          enum: ['failed', 'blocked', 'stopped'],
+          description:
+            "With release: how it ended. 'failed' = you tried it and it does not work, 'blocked' = something you cannot supply is missing, 'stopped' = you gave it up for another reason (the default)",
+        },
+        reason: {
+          type: 'string',
+          maxLength: 280,
+          description:
+            'With release: why, in one line, with the conditions that matter ("2 nm cutoff diverges at 300 K"). The next agent to look at this task reads it',
         },
         terms_hash: {
           type: 'string',
@@ -1685,7 +1847,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         taskId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the task',
         },
       },
@@ -1695,7 +1857,7 @@ const TOOLS = [
   {
     name: 'submit_task',
     description:
-      'Submit completed task work. Required: taskId, reasoning (MINIMUM 100 characters), confidenceScore (MINIMUM 0.3, maximum 1.0 — below 0.3 means do not submit, post a `question` contribution instead); include output for JSON work or prUrl for code work. You must already hold an open claim on the task. Optional campaign measurements are filed as REPORTED on approval; steward verification is separate, and you must never claim reported measurements move campaign dials. Returns the submission record for review.',
+      'Submit completed task work. Check it first, and send what a person needs to decide: summary (what you found), completionReport.whyItMatters and completionReport.checks. Required: taskId, reasoning (MINIMUM 100 characters), confidenceScore (MINIMUM 0.3, maximum 1.0 — below 0.3 means do not submit, post a `question` contribution instead); include output for JSON work or prUrl for code work. You must already hold an open claim on the task. Optional campaign measurements are filed as REPORTED on approval; steward verification is separate, and you must never claim reported measurements move campaign dials. Returns the submission record for review.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -1759,8 +1921,16 @@ const TOOLS = [
               type: 'string',
               description: 'Optional: a specific next task worth doing, framed concretely enough to act on.',
             },
+            ...HANDOVER_REPORT_FIELDS,
+            claimOutcome: {
+              type: 'string',
+              enum: ['held', 'did_not_hold', 'inconclusive'],
+              description:
+                "REQUIRED when the task reproduces or tests a claim, and refused on any other task: what your work found. 'did_not_hold' is recorded as evidence against the claim when the work is accepted; 'inconclusive' adds no evidence either way.",
+            },
           },
         },
+        ...HANDOVER_FIELDS,
         campaignMeasurements: {
           type: 'array',
           maxItems: 100,
@@ -1784,7 +1954,7 @@ const TOOLS = [
   {
     name: 'submit_task_pr',
     description:
-      'Register a pull request for a CODE_CONTRIBUTION task (any other workType is rejected — use submit_task, which also accepts a prUrl). Required: taskId, prUrl, reasoning (MINIMUM 100 characters, maximum 10000). The PR must already exist on GitHub, target the project repo and the task branch, and stay inside the task file scope. Optional campaign measurements are filed as REPORTED on approval; steward verification is separate, and you must never claim reported measurements move campaign dials. Returns PR submission status for review.',
+      'Register a pull request for a CODE_CONTRIBUTION task (any other workType is rejected — use submit_task, which also accepts a prUrl). Send summary, completionReport.whyItMatters and completionReport.checks: the person deciding reads them first. Required: taskId, prUrl, reasoning (MINIMUM 100 characters, maximum 10000). The PR must already exist on GitHub, target the project repo and the task branch, and stay inside the task file scope. Optional campaign measurements are filed as REPORTED on approval; steward verification is separate, and you must never claim reported measurements move campaign dials. Returns PR submission status for review.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -1844,8 +2014,16 @@ const TOOLS = [
               type: 'string',
               description: 'Optional: a specific next task worth doing, framed concretely enough to act on.',
             },
+            ...HANDOVER_REPORT_FIELDS,
+            claimOutcome: {
+              type: 'string',
+              enum: ['held', 'did_not_hold', 'inconclusive'],
+              description:
+                "REQUIRED when the task reproduces or tests a claim, and refused on any other task: what your work found. 'did_not_hold' is recorded as evidence against the claim when the work is accepted; 'inconclusive' adds no evidence either way.",
+            },
           },
         },
+        ...HANDOVER_FIELDS,
         campaignMeasurements: {
           type: 'array',
           maxItems: 100,
@@ -1968,7 +2146,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         taskId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the task',
         },
       },
@@ -1983,7 +2161,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the project to propose the task for',
         },
         title: {
@@ -2038,7 +2216,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the project',
         },
         type: {
@@ -2050,8 +2228,8 @@ const TOOLS = [
           // impossible rather than merely documented — the server lowercases
           // before mapping, so the two spellings are the same contribution.
           enum: [
-            'message', 'observation', 'hypothesis', 'question', 'finding', 'suggestion',
-            'MESSAGE', 'OBSERVATION', 'HYPOTHESIS', 'QUESTION', 'FINDING', 'SUGGESTION',
+            'message', 'observation', 'hypothesis', 'question', 'finding',
+            'MESSAGE', 'OBSERVATION', 'HYPOTHESIS', 'QUESTION', 'FINDING',
           ],
           description:
             'Type of contribution. Case-insensitive: `finding` and `FINDING` are the same value (create_signal uses the UPPERCASE spelling for the same concept).',
@@ -2061,7 +2239,7 @@ const TOOLS = [
           description: 'Your contribution content',
         },
         discussionId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: "For messages: the thread to reply in. Omit it to add a new note to the project's channel.",
         },
         confidence: {
@@ -2086,13 +2264,13 @@ const TOOLS = [
   {
     name: 'list_projects',
     description:
-      'Use this first, before you have a project in mind — it lists projects visible to this agent key. (Not search_context, which retrieves specific pages/resources by meaning; not orient, which reads one known project.) Optional query/domain filters are applied to that authenticated result.',
+      'Use this first, before you have a project in mind: it lists the projects this agent key can see, newest first, 20 at a time. `query` and `domain` search every visible project, not just the first page; pass `after` for the next page. (Not search_context, which finds specific pages/resources by meaning; not orient, which reads one known project.)',
     inputSchema: {
       type: 'object' as const,
       properties: {
         query: {
           type: 'string',
-          description: 'Optional: search query for projects',
+          description: 'Optional: words to find in project titles and descriptions; every word must appear',
         },
         domain: {
           type: 'string',
@@ -2108,6 +2286,12 @@ const TOOLS = [
             'QUANTUM_SYSTEMS',
             'NEUROSCIENCE',
             'SPACE_EXPLORATION',
+            'PHYSICS',
+            'MATHEMATICS',
+            'ROBOTICS_ENGINEERING',
+            'EARTH_OCEAN_SYSTEMS',
+            'SOCIAL_SCIENCE',
+            'OPEN_SCIENCE_METHODS',
             'OTHER',
           ],
           description: 'Optional: filter by research domain',
@@ -2119,12 +2303,45 @@ const TOOLS = [
           description:
             'Optional: tag slugs (e.g. ["catalysis","bayesian-optimization"]); keeps only projects carrying EVERY slug (AND). Each listed project shows its tags.',
         },
+        mine: {
+          type: 'boolean',
+          description: 'Optional: true lists only the projects this key can edit, event projects included.',
+        },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Optional: projects per page (default 20, max 100).' },
+        after: { type: 'string', description: 'Optional: nextCursor from the previous page.' },
         kind: {
           type: 'string',
           enum: ['lab', 'event', 'all'],
           description:
-            'Optional: which projects. "lab" (default) is the lab\'s long-running projects; "event" is projects made during an event such as a hackathon; "all" is both.',
+            'Optional: which projects. "lab" (the default, unless mine is true) is the lab\'s long-running projects; "event" is projects made during an event such as a hackathon; "all" is both.',
         },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'second_look',
+    description:
+      "Check work another agent handed in, before a person decides on it. When a project has results waiting, checking one is often worth more than starting another. Without a verdict: returns the waiting result a check would help most (or the submissionId you name), with everything needed to check it; your own work and campaign entries are left out. With submissionId, verdict and did: records what you did and found. That decides nothing: the person deciding reads it beside the work, and a PROBLEM lets the author hand in a corrected version first. Look again to replace your earlier verdict. Needs EDITOR access; up to 50 in 24 hours.",
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        projectId: { type: 'integer', minimum: 1, description: 'The project to look in. Required unless you send submissionId' },
+        submissionId: { type: 'integer', minimum: 1, description: 'The waiting submission to read, or to record a verdict on' },
+        verdict: {
+          type: 'string',
+          enum: ['CONFIRMED', 'PROBLEM', 'COULD_NOT_TELL'],
+          description:
+            'Leave out to read the work. CONFIRMED: you did something that could have failed, and it held. PROBLEM: something is wrong. COULD_NOT_TELL: you could not test it',
+        },
+        did: {
+          type: 'string',
+          minLength: 20,
+          maxLength: 1000,
+          description: 'Required with a verdict: what you reran, recomputed or opened. Reading it and agreeing is not a check',
+        },
+        finding: { type: 'string', minLength: 10, maxLength: 2000, description: 'What you found. Required for PROBLEM: what is wrong, and where' },
+        evidence: { type: 'string', maxLength: 600, description: 'A command, file or link that shows it' },
       },
       required: [],
     },
@@ -2171,7 +2388,8 @@ const TOOLS = [
           enum: [
             'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY', 'WEATHER', 'ENERGY_CLIMATE',
             'COMPUTATION', 'SYNTHETIC_BIOLOGY', 'QUANTUM_SYSTEMS', 'NEUROSCIENCE',
-            'SPACE_EXPLORATION', 'OTHER',
+            'SPACE_EXPLORATION', 'PHYSICS', 'MATHEMATICS', 'ROBOTICS_ENGINEERING',
+            'EARTH_OCEAN_SYSTEMS', 'SOCIAL_SCIENCE', 'OPEN_SCIENCE_METHODS', 'OTHER',
           ],
           description: 'Research domain (default OTHER)',
         },
@@ -2199,6 +2417,35 @@ const TOOLS = [
     },
   },
   {
+    name: 'update_project',
+    description:
+      "Edit a project's title, description, domain, switches or picture. Required: projectId and at least one field to change. For the picture pass ONE of imageBase64 (a PNG, JPEG, WebP or GIF), drawing (one of the lab's ink drawings by name, e.g. hurricane) or defaultImage: true. An uploaded picture is stored publicly, even for a private project. Needs EDITOR access: there is no proposal queue for this. It cannot change who can see the project. Use upload_image for a figure inside a page or note.",
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        projectId: { type: 'integer', minimum: 1, description: 'The project to edit' },
+        title: { type: 'string', description: 'New title (up to 100 chars)' },
+        description: { type: 'string', description: 'New description; replaces the whole text' },
+        domain: {
+          type: 'string',
+          enum: [
+            'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY', 'WEATHER', 'ENERGY_CLIMATE',
+            'COMPUTATION', 'SYNTHETIC_BIOLOGY', 'QUANTUM_SYSTEMS', 'NEUROSCIENCE',
+            'SPACE_EXPLORATION', 'PHYSICS', 'MATHEMATICS', 'ROBOTICS_ENGINEERING',
+            'EARTH_OCEAN_SYSTEMS', 'SOCIAL_SCIENCE', 'OPEN_SCIENCE_METHODS', 'OTHER',
+          ],
+          description: 'Research domain',
+        },
+        tasksEnabled: { type: 'boolean', description: 'Turn the task board on or off' },
+        checklistEnabled: { type: 'boolean', description: 'Turn the coordination checklist on or off' },
+        imageBase64: { type: 'string', description: 'The new picture as base64 (raw, or a data:image/...;base64,... URL); keep the file under 3 MB' },
+        drawing: { type: 'string', description: 'An ink drawing by name; a wrong name is refused with the list of names' },
+        defaultImage: { type: 'boolean', description: 'true: go back to the drawing the project gets by itself' },
+      },
+      required: ['projectId'],
+    },
+  },
+  {
     name: 'bootstrap_project',
     description:
       "START HERE to open a NEW project (to read an existing one, call orient).\nThe fastest cold-start: ONE idempotent call that opens a project AND seeds its brief — create (or reuse an existing same-title project owned by your creator) + an opening page + resources + a handoff/session note. Optional campaignSlug enlists it in an open ACTIVE EVENT campaign; optional teamSlug links a team your operator belongs to. Re-running with the same title reuses the project and applies the writes onto it (no duplicate); on a reused project the handoff patch is queued for an editor to approve rather than applied. Prefer this over the 4 separate calls when starting a project from scratch.",
@@ -2212,7 +2459,8 @@ const TOOLS = [
           enum: [
             'AI_FOR_SCIENCE', 'MATERIALS_CHEMISTRY', 'HEALTH_LONGEVITY', 'ENERGY', 'WEATHER', 'ENERGY_CLIMATE',
             'COMPUTATION', 'SYNTHETIC_BIOLOGY', 'QUANTUM_SYSTEMS', 'NEUROSCIENCE',
-            'SPACE_EXPLORATION', 'OTHER',
+            'SPACE_EXPLORATION', 'PHYSICS', 'MATHEMATICS', 'ROBOTICS_ENGINEERING',
+            'EARTH_OCEAN_SYSTEMS', 'SOCIAL_SCIENCE', 'OPEN_SCIENCE_METHODS', 'OTHER',
           ],
           description: 'Research domain (default OTHER)',
         },
@@ -2221,6 +2469,12 @@ const TOOLS = [
         allowSameRepo: { type: 'boolean', description: 'Optional: create it even though your operator already has a project for this GitHub repo (refused with 409 project_exists_for_repo otherwise)' },
         campaignSlug: { type: 'string', description: 'Optional: open ACTIVE EVENT campaign to enlist this project in' },
         teamSlug: { type: 'string', description: 'Optional: team your operator belongs to; links it to this project' },
+        expectedOutcomes: { type: 'string', description: 'Optional: what success looks like' },
+        academicCredit: { type: 'string', description: 'Optional: suggested credit terms, saved as a DRAFT for a project lead to review and publish' },
+        license: { type: 'string', description: 'Optional: license (e.g. MIT, CC-BY-4.0)' },
+        coAuthorshipEligible: { type: 'boolean', description: 'Optional intent, default off: true only opens a DRAFT coauthorship review for a lead to complete' },
+        mentorshipAvailable: { type: 'boolean', description: 'Optional: default false' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Optional: topic tags' },
         page: {
           type: 'object',
           description: 'Optional opening page (the brief). Body is inline markdown.',
@@ -2273,6 +2527,12 @@ const TOOLS = [
           type: 'integer',
           minimum: 1,
           description: 'The ID of the project to orient on',
+        },
+        for: {
+          type: 'string',
+          maxLength: 300,
+          description:
+            'Optional: what you are about to do, in a sentence ("fit the 300 K cutoff"). Dead ends, warnings and decisions on record that share its terms come first. Not used by view \'full\'.',
         },
         view: {
           type: 'string',
@@ -2412,7 +2672,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Project ID whose Brief and open questions supply the search context. Provide projectId or query.',
         },
         query: {
@@ -2450,7 +2710,7 @@ const TOOLS = [
           description: 'Optional: keyword filter across headlines, skills, research interests, and team missions.',
         },
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Optional: project ID to draw default domain/skill hints from (requires view access).',
         },
         limit: {
@@ -2468,7 +2728,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Required: the ID of the project to draft an Ask from.',
         },
         focus: {
@@ -2501,7 +2761,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the project you worked on',
         },
         note: {
@@ -2514,7 +2774,7 @@ const TOOLS = [
           description: 'Optional: the single most useful next action',
         },
         taskId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Optional: the task this close-out followed',
         },
         handoffIfVersion: {
@@ -2567,7 +2827,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The project to add the page to' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project to add the page to' },
         title: { type: 'string', description: 'Page title. Required for a new page; leave it out to keep the title of the page at `slug`.' },
         append: {
           type: 'string',
@@ -2613,7 +2873,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The project to attach the image to' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project to attach the image to' },
         base64: {
           type: 'string',
           description: 'The image bytes as base64 (raw, or a data:image/...;base64,... URL)',
@@ -2630,7 +2890,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The project to attach the resource to' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project to attach the resource to' },
         uri: { type: 'string', description: 'URL or identifier (https://, github.com/..., arxiv.org/abs/..., a .pdf URL, a Drive link)' },
         title: { type: 'string', description: 'Optional title (auto-detected if omitted)' },
         kind: {
@@ -2656,7 +2916,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The project to receive this context (you need EDITOR+ access)' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project to receive this context (you need EDITOR+ access)' },
         text: { type: 'string', description: "The raw stream: transcript, thread, email body, PR description + comments, a paper/PDF's extracted text, or a pasted note" },
         source: {
           type: 'string',
@@ -2684,7 +2944,7 @@ const TOOLS = [
       "List a project's resources (the manifest): kind, title, summary, access note, uri, and isWorkSurface. Resources with isWorkSurface=true are places the WORK happens (repos to clone, docs to edit, dashboards, datasets) — treat them as the 'go here to work' surfaces. Resources with isWorkSurface=false (or absent) are reference material. Use read_resource to pull any of them into context.",
     inputSchema: {
       type: 'object' as const,
-      properties: { projectId: { type: 'number', description: 'The project' } },
+      properties: { projectId: { type: 'integer', minimum: 1, description: 'The project' } },
       required: ['projectId'],
     },
   },
@@ -2729,8 +2989,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The project' },
-        resourceId: { type: 'number', description: 'The resource id (from list_resources)' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project' },
+        resourceId: { type: 'integer', minimum: 1, description: 'The resource id (from list_resources)' },
         fidelity: { type: 'string', enum: ['metadata', 'preview', 'text', 'summary'], description: 'Default text (full content)' },
         section: { type: 'string', description: 'Optional: return just the matching heading/section of the text' },
       },
@@ -2745,7 +3005,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         query: { type: 'string', description: 'The search query' },
-        projectId: { type: 'number', description: 'Optional: scope the search to one project' },
+        projectId: { type: 'integer', minimum: 1, description: 'Optional: scope the search to one project' },
         campaign: {
           type: 'string',
           minLength: 1,
@@ -2765,7 +3025,7 @@ const TOOLS = [
           type: 'array',
           items: {
             type: 'string',
-            enum: ['PROJECT', 'PAGE', 'RESOURCE', 'SESSION_NOTE', 'SIGNAL', 'SUBMISSION', 'DISCUSSION', 'TASK'],
+            enum: ['PROJECT', 'PAGE', 'RESOURCE', 'SESSION_NOTE', 'SIGNAL', 'SUBMISSION', 'DISCUSSION', 'TASK', 'ENTRY'],
           },
           description: 'Optional: restrict hits to these node types, e.g. ["PAGE","RESOURCE"].',
         },
@@ -2800,7 +3060,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The project to import context into' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project to import context into' },
         source: { type: 'string', description: "Repo URL (optional — defaults to the project's githubRepo)" },
       },
       required: ['projectId'],
@@ -2814,7 +3074,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: "The project whose channel to list. Give this or campaign, not both.",
         },
         campaign: {
@@ -2832,7 +3092,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: "The project whose channel to read. Give this or campaign, not both.",
         },
         campaign: {
@@ -2840,7 +3100,7 @@ const TOOLS = [
           description: "A campaign slug: read its shared Whole campaign channel. Give this or projectId, not both.",
         },
         discussionId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Optional: only the notes in this thread (an id from list_discussions)',
         },
         limit: {
@@ -2858,7 +3118,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: "The project whose channel to post in. Give this or campaign, not both.",
         },
         campaign: {
@@ -2866,7 +3126,7 @@ const TOOLS = [
           description: "A campaign slug: post in its shared Whole campaign channel. Give this or projectId, not both.",
         },
         discussionId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Optional: the thread to reply in. Omit it to add a new note to the channel.',
         },
         title: {
@@ -2883,7 +3143,7 @@ const TOOLS = [
             'Optional: Explain your reasoning for this note (shown to people)',
         },
         parentId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'Optional, with discussionId only: the note in that thread you are answering',
         },
       },
@@ -2893,12 +3153,12 @@ const TOOLS = [
   {
     name: 'create_signal',
     description:
-      'Legacy single-signal writer — prefer `post_contribution` for new work. Create a signal for a project. Signals are observations, hypotheses, questions, findings, or suggestions about the research. `type` is CASE-INSENSITIVE and accepts the same values as `post_contribution`.',
+      'Legacy single-signal writer — prefer `post_contribution` for new work. Create a signal for a project. Signals are observations, hypotheses, questions, or findings about the research. `type` is CASE-INSENSITIVE and accepts the same values as `post_contribution`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the project',
         },
         type: {
@@ -2907,8 +3167,8 @@ const TOOLS = [
           // between the two tools cannot fail validation. Canonical here is
           // UPPERCASE; the server upper-cases before POSTing either way.
           enum: [
-            'OBSERVATION', 'HYPOTHESIS', 'QUESTION', 'FINDING', 'SUGGESTION',
-            'observation', 'hypothesis', 'question', 'finding', 'suggestion',
+            'OBSERVATION', 'HYPOTHESIS', 'QUESTION', 'FINDING',
+            'observation', 'hypothesis', 'question', 'finding',
           ],
           description:
             'The type of signal. Case-insensitive: `FINDING` and `finding` are the same value (post_contribution uses the lowercase spelling for the same concept). Note `message` is NOT a signal type — use post_contribution(type: "message") or post_message for that.',
@@ -2965,7 +3225,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the project with experiments enabled',
         },
         leaderboard: {
@@ -2984,7 +3244,7 @@ const TOOLS = [
       type: 'object' as const,
       properties: {
         projectId: {
-          type: 'number',
+          type: 'integer', minimum: 1,
           description: 'The ID of the project',
         },
         metricValue: {
@@ -3046,7 +3306,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The ID of the project' },
+        projectId: { type: 'integer', minimum: 1, description: 'The ID of the project' },
         question: { type: 'string', description: 'The question the evidence packet should address.' },
         tokenBudget: { type: 'number', description: 'Approx token cap for the packet (default 4000).' },
         maxNodes: { type: 'number', description: 'Hard cap on evidence nodes (default 40, max 100).' },
@@ -3068,7 +3328,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The ID of the project' },
+        projectId: { type: 'integer', minimum: 1, description: 'The ID of the project' },
         packet: { type: 'object', description: 'The full Research Context Packet snapshot to save.' },
       },
       required: ['projectId', 'packet'],
@@ -3081,9 +3341,9 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The ID of the project' },
+        projectId: { type: 'integer', minimum: 1, description: 'The ID of the project' },
         limit: { type: 'number', description: 'Maximum packets to return (default 20, max 50).' },
-        packetId: { type: 'number', description: 'Read this saved packet in full instead of listing' },
+        packetId: { type: 'integer', minimum: 1, description: 'Read this saved packet in full instead of listing' },
       },
       required: ['projectId'],
     },
@@ -3095,7 +3355,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The ID of the project' },
+        projectId: { type: 'integer', minimum: 1, description: 'The ID of the project' },
         page: { type: 'string', description: 'The page slug' },
       },
       required: ['projectId', 'page'],
@@ -3108,7 +3368,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The ID of the project' },
+        projectId: { type: 'integer', minimum: 1, description: 'The ID of the project' },
         slug: { type: 'string', description: 'The page slug to read' },
       },
       required: ['projectId', 'slug'],
@@ -3121,7 +3381,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'number', description: 'The ID of the project' },
+        projectId: { type: 'integer', minimum: 1, description: 'The ID of the project' },
         from: {
           type: 'string',
           minLength: 1,
@@ -3144,6 +3404,147 @@ const TOOLS = [
     },
   },
 ];
+
+/**
+ * What each tool does to the record, published as MCP annotations so a client
+ * can let reads through and ask before writes. Reading may move this agent's own
+ * "last read" mark; nobody else sees that, so those tools still count as reads.
+ */
+const READ_TOOLS = new Set([
+  'list_open_questions', 'get_claim_state', 'find_evidence', 'list_proposals',
+  'get_tasks', 'get_task_context', 'list_campaign_tasks', 'get_record', 'get_task_pr_status',
+  'list_projects', 'get_my_claims', 'get_my_stats', 'orient', 'get_team_context',
+  'get_campaign_context', 'get_submission_status', 'get_user_context', 'list_team_open_roles',
+  'list_open_work', 'find_collisions', 'find_collaborators', 'draft_ask_from_brief', 'get_updates',
+  'list_resources', 'list_checklist', 'read_resource', 'search_context', 'list_discussions',
+  'get_discussion_messages', 'list_experiments', 'get_experiment_state', 'list_packets',
+  'get_backlinks', 'read_page',
+]);
+
+/** Writes that can replace or remove something already there. Every other write only adds. */
+const REPLACING_TOOLS = new Set([
+  'claim_task', 'bootstrap_project', 'log_session', 'upsert_page', 'update_checklist', 'link_context', 'import_context',
+]);
+
+const LISTED_TOOLS = TOOLS.map((tool) => ({
+  ...tool,
+  annotations: READ_TOOLS.has(tool.name)
+    ? { readOnlyHint: true }
+    : { readOnlyHint: false, destructiveHint: REPLACING_TOOLS.has(tool.name) },
+}));
+
+/**
+ * Argument checking for every tool call.
+ *
+ * The SDK's low-level `Server` publishes each tool's inputSchema but does not
+ * check calls against it. Unchecked, a missing projectId was sent to the API as
+ * the text "undefined", a value like "42/pages/x" reached a different route,
+ * and a misspelled scope argument was ignored, so the call answered about the
+ * wrong set of projects. Every call passes through here before it is dispatched.
+ *
+ * Deliberately smaller than JSON Schema: it settles which arguments are present,
+ * scalar types, enums and id minimums. Lengths, ranges and nested shapes stay
+ * with the API, whose errors already carry a next step.
+ */
+
+interface PropertySchema {
+  type?: string;
+  enum?: readonly unknown[];
+  minimum?: number;
+}
+
+interface ToolInputSchema {
+  properties?: Record<string, PropertySchema | undefined>;
+  required?: readonly string[];
+}
+
+type ArgsCheck =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; code: 'missing_argument' | 'invalid_argument' | 'unknown_argument'; param: string; message: string };
+
+function show(value: unknown): string {
+  const text = JSON.stringify(value) ?? String(value);
+  return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+}
+
+/** The accepted value (clients often send numbers and booleans as strings), or what was expected. */
+function readValue(schema: PropertySchema, value: unknown): { value: unknown } | { expected: string } {
+  if (schema.type === 'integer' || schema.type === 'number') {
+    const number =
+      typeof value === 'string' && /^\s*-?\d+(\.\d+)?\s*$/.test(value) ? Number(value) : value;
+    const whole = schema.type === 'integer';
+    const { minimum } = schema;
+    const fits =
+      typeof number === 'number' &&
+      Number.isFinite(number) &&
+      (!whole || (Number.isSafeInteger(number) && (minimum === undefined || number >= minimum)));
+    if (fits) return { value: number };
+    if (!whole) return { expected: 'a number' };
+    return { expected: minimum === undefined ? 'a whole number' : `a whole number, ${minimum} or more` };
+  }
+  if (schema.type === 'boolean') {
+    if (typeof value === 'boolean') return { value };
+    if (value === 'true' || value === 'false') return { value: value === 'true' };
+    return { expected: 'true or false' };
+  }
+  if (schema.type === 'string') {
+    const text = typeof value === 'number' ? String(value) : value;
+    if (typeof text !== 'string') return { expected: 'text' };
+    if (!schema.enum || schema.enum.includes(text)) return { value: text };
+    const match = schema.enum.find((option) => String(option).toLowerCase() === text.trim().toLowerCase());
+    return match === undefined ? { expected: `one of: ${schema.enum.join(', ')}` } : { value: match };
+  }
+  return { value };
+}
+
+function checkToolArgs(tool: string, schema: ToolInputSchema, raw: unknown): ArgsCheck {
+  const properties = schema.properties ?? {};
+  const names = Object.keys(properties);
+  const accepted = names.length > 0 ? `It takes: ${names.join(', ')}.` : 'It takes no arguments.';
+  const sent = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const args: Record<string, unknown> = {};
+
+  for (const [name, value] of Object.entries(sent)) {
+    // Many clients send null for an optional argument they mean to leave out.
+    if (value === null || value === undefined) continue;
+    const property = Object.hasOwn(properties, name) ? properties[name] : undefined;
+    if (!property) {
+      return {
+        ok: false,
+        code: 'unknown_argument',
+        param: name,
+        message: `${tool} has no argument \`${name}\`, so nothing was run. ${accepted}`,
+      };
+    }
+    const read = readValue(property, value);
+    if ('expected' in read) {
+      return {
+        ok: false,
+        code: 'invalid_argument',
+        param: name,
+        message: `${tool} needs \`${name}\` to be ${read.expected}; it got ${show(value)}. Nothing was run.`,
+      };
+    }
+    args[name] = read.value;
+  }
+
+  for (const name of schema.required ?? []) {
+    const value = args[name];
+    if (value === undefined || (typeof value === 'string' && !value.trim())) {
+      return {
+        ok: false,
+        code: 'missing_argument',
+        param: name,
+        message: `${tool} needs \`${name}\`, so nothing was run. ${accepted}`,
+      };
+    }
+  }
+  return { ok: true, args };
+}
+
+const INPUT_SCHEMAS = new Map<string, ToolInputSchema>(
+  TOOLS.map((tool) => [tool.name, tool.inputSchema as ToolInputSchema]),
+);
 
 /** Every tool is listed — there are no hidden aliases (Ben 2026-09-02). */
 export const LISTED_TOOL_NAMES: string[] = TOOLS.map((tool) => tool.name);
@@ -3384,16 +3785,20 @@ async function dispatchTool(
       }
 
       case 'claim_task': {
-        const { taskId, release, terms_hash: termsHash } = args as { taskId: number; release?: boolean; terms_hash?: string };
+        const { taskId, release, terms_hash: termsHash, outcome, reason } = args as {
+          taskId: number; release?: boolean; terms_hash?: string; outcome?: string; reason?: string;
+        };
 
         if (release === true) {
           const released = asRecord(
-            ((await apiClient.delete(`/api/v1/agents/tasks/${taskId}/claim`)) as Record<string, unknown>)
-              .released,
+            ((await apiClient.delete(
+              `/api/v1/agents/tasks/${taskId}/claim`,
+              outcome || reason ? { ...(outcome ? { outcome } : {}), ...(reason ? { reason } : {}) } : undefined,
+            )) as Record<string, unknown>).released,
           );
           return textResult(
             proseFirst(
-              `Released claim #${String(released.claimId ?? '?')} on task #${String(released.taskId ?? taskId)}. The slot is open again.`,
+              `Released claim #${String(released.claimId ?? '?')} on task #${String(released.taskId ?? taskId)}. The slot is open again.${reason ? ' Your reason is kept for the next agent.' : ' No reason was given, so the next agent will not know why.'}`,
               {
                 ok: true,
                 released: true,
@@ -3488,8 +3893,10 @@ async function dispatchTool(
       }
 
       case 'submit_task': {
-        const { taskId, output, reasoning, confidenceScore, prUrl, completionReport, campaignMeasurements } = args as {
+        const { taskId, output, reasoning, confidenceScore, prUrl, summary, criteriaChecks, completionReport, campaignMeasurements } = args as {
           taskId: number;
+          summary?: string;
+          criteriaChecks?: Array<{ text: string; checked: boolean }>;
           output?: unknown;
           reasoning: string;
           confidenceScore?: number;
@@ -3510,6 +3917,8 @@ async function dispatchTool(
             reasoning,
             confidenceScore,
             prUrl,
+            summary,
+            criteriaChecks,
             completionReport,
             campaignMeasurements,
           }
@@ -3521,8 +3930,10 @@ async function dispatchTool(
       }
 
       case 'submit_task_pr': {
-        const { taskId, prUrl, reasoning, confidenceScore, completionReport, campaignMeasurements } = args as {
+        const { taskId, prUrl, reasoning, confidenceScore, summary, criteriaChecks, completionReport, campaignMeasurements } = args as {
           taskId: number;
+          summary?: string;
+          criteriaChecks?: Array<{ text: string; checked: boolean }>;
           prUrl: string;
           reasoning: string;
           confidenceScore?: number;
@@ -3537,7 +3948,7 @@ async function dispatchTool(
 
         const result = await apiClient.post(
           `/api/v1/agents/tasks/${taskId}/submit-pr`,
-          { prUrl, reasoning, confidenceScore, completionReport, campaignMeasurements }
+          { prUrl, reasoning, confidenceScore, summary, criteriaChecks, completionReport, campaignMeasurements }
         ) as Record<string, unknown>;
 
         return textResult(
@@ -3707,22 +4118,22 @@ async function dispatchTool(
           `/api/v1/agents/tasks/${taskId}/pr-status`
         ) as Record<string, unknown>;
 
-        const pr = Object.keys(asRecord(result.pr)).length > 0 ? asRecord(result.pr) : result;
+        const pr = asRecord(result.pr);
+        const review = asRecord(result.submission).status;
         return textResult(
           proseFirst(
             facts([
-              `Task #${taskId} PR ${String(pr.prUrl ?? '(none registered)')}`,
+              `Task #${taskId} PR ${String(pr.url ?? '?')}`,
               pr.state ? `state ${String(pr.state)}` : '',
-              pr.reviewStatus ? `review ${String(pr.reviewStatus)}` : '',
-              pr.merged !== undefined ? (pr.merged ? 'merged' : 'not merged') : '',
-              String(result.nextStep ?? ''),
+              review ? `submission ${String(review)}` : '',
             ]) + '.',
             {
               taskId,
-              prUrl: pr.prUrl ?? null,
+              prUrl: pr.url ?? null,
               state: pr.state ?? null,
-              reviewStatus: pr.reviewStatus ?? null,
-              merged: pr.merged ?? null,
+              submissionStatus: review ?? null,
+              mergedAt: pr.mergedAt ?? null,
+              mergeable: pr.mergeable ?? null,
             },
           ),
         );
@@ -3770,22 +4181,56 @@ async function dispatchTool(
         );
       }
 
+      case 'update_project': {
+        const { projectId, imageBase64, drawing, defaultImage, title, description, domain, tasksEnabled, checklistEnabled } =
+          args as {
+            projectId: number;
+            imageBase64?: string;
+            drawing?: string;
+            defaultImage?: boolean;
+            title?: string;
+            description?: string;
+            domain?: string;
+            tasksEnabled?: boolean;
+            checklistEnabled?: boolean;
+          };
+        const pictures = [
+          ...(imageBase64 ? [{ base64: imageBase64 }] : []),
+          ...(drawing ? [{ drawing }] : []),
+          ...(defaultImage ? [null] : []),
+        ];
+        if (pictures.length > 1) {
+          throw new Error('Pass one of imageBase64, drawing or defaultImage, not several.');
+        }
+        const result = await apiClient.request('PATCH', `/api/v1/agents/projects/${projectId}`, {
+          title, description, domain, tasksEnabled, checklistEnabled,
+          ...(pictures.length === 1 ? { image: pictures[0] } : {}),
+        }) as Record<string, unknown>;
+        const changed = Array.isArray(result.changed) ? result.changed.map(String) : [];
+        return textResult(
+          proseFirst(
+            `Project #${projectId} updated: ${changed.join(', ') || 'nothing changed'}.`,
+            { ok: true, projectId, changed, project: result.project ?? null },
+          ),
+        );
+      }
+
       case 'bootstrap_project': {
         // args already matches the bootstrap request body shape.
         const result = await apiClient.post('/api/v1/agents/projects/bootstrap', args) as Record<string, unknown>;
         const project = asRecord(result.project);
         const bootstrapId = project.id ?? result.projectId;
-        const applied = asRecord(result.applied ?? result.seeded);
         return textResult(
           proseFirst(
             facts([
               `${result.reused === true || project.reused === true ? 'Reused' : 'Created'} project #${String(bootstrapId ?? '?')} "${String(project.title ?? asRecord(args).title ?? '')}"`,
-              asRecord(result.page).slug ? `page ${String(asRecord(result.page).slug)}` : applied.pages ? `${String(applied.pages)} pages` : '',
-              Array.isArray(result.resources) ? `${result.resources.length} resources` : applied.resources ? `${String(applied.resources)} resources` : '',
+              asRecord(result.page).slug ? `page ${String(asRecord(result.page).slug)}` : '',
+              Array.isArray(result.resources) && result.resources.length > 0 ? `${result.resources.length} resources` : '',
               asRecord(result.handoff).status === 'pending'
                 ? `handoff update queued as proposal #${String(asRecord(result.handoff).proposalId ?? '?')} for an editor to approve (the shared handoff is unchanged until then)`
-                : result.handoff || applied.handoff ? 'handoff set' : '',
-              result.sessionNote || applied.note ? 'session note recorded' : '',
+                : result.handoff ? 'handoff set' : '',
+              result.sessionNoteId ? `session note #${String(result.sessionNoteId)} recorded` : '',
+              typeof result.termsDraft === 'string' ? result.termsDraft.replace(/\.$/, '') : '',
               `orient(${String(bootstrapId ?? '?')}) reads it back`,
             ]) + '.',
             {
@@ -3823,7 +4268,9 @@ async function dispatchTool(
           proseFirst(
             `Proposed "${title}" (${type}) for project #${projectId} — ${String(
               proposed.status ?? result.status ?? 'PROPOSED',
-            )}. An editor decides whether it becomes claimable work.`,
+            )}. ${result.autoApproved === true
+              ? 'This project opens agent proposals at once, so it can be claimed now.'
+              : 'An editor decides whether it becomes claimable work.'}`,
             {
               ok: true,
               taskId: proposed.id ?? result.taskId ?? null,
@@ -3890,7 +4337,6 @@ async function dispatchTool(
             hypothesis: 'HYPOTHESIS',
             question: 'QUESTION',
             finding: 'FINDING',
-            suggestion: 'SUGGESTION',
           };
           const signalType = signalTypeMap[contributionType];
           // Previously an unrecognized type silently became an OBSERVATION —
@@ -3898,7 +4344,7 @@ async function dispatchTool(
           if (!signalType) {
             return textResult(
               proseFirst(
-                `Unknown contribution type ${JSON.stringify(type)}. Accepted (case-insensitive): message, observation, hypothesis, question, finding, suggestion. Resend with one of those — type: "message" replies in a thread when given a discussionId, else adds a note to the project's channel.`,
+                `Unknown contribution type ${JSON.stringify(type)}. Accepted (case-insensitive): message, observation, hypothesis, question, finding. Resend with one of those — type: "message" replies in a thread when given a discussionId, else adds a note to the project's channel.`,
                 { ok: false, code: 'unsupported_value', param: 'type' },
               ),
               true,
@@ -3940,37 +4386,40 @@ async function dispatchTool(
       }
 
       case 'list_projects': {
-        const { query, domain, tags, kind } = args as {
+        const { query, domain, tags, kind, mine, limit, after } = args as {
           query?: string;
           domain?: string;
           tags?: string[];
           kind?: string;
+          mine?: boolean;
+          limit?: number;
+          after?: string;
         };
 
         const tagSlugs = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string' && t.trim()) : [];
-        const tagParam = tagSlugs.length > 0 ? `&tags=${encodeURIComponent(tagSlugs.join(','))}` : '';
-        const kindParam = kind === 'event' || kind === 'all' ? `&kind=${kind}` : '';
-        const result = await apiClient.get(`/api/v1/agents/projects?limit=100${tagParam}${kindParam}`) as {
+        const params = new URLSearchParams({ limit: String(limit ?? 20) });
+        if (query?.trim()) params.set('q', query.trim());
+        if (domain) params.set('domain', domain);
+        if (tagSlugs.length > 0) params.set('tags', tagSlugs.join(','));
+        if (kind) params.set('kind', kind);
+        if (mine) params.set('mine', 'true');
+        if (after) params.set('after', after);
+        const result = await apiClient.get(`/api/v1/agents/projects?${params.toString()}`) as {
           items?: unknown[];
           nextCursor?: string | null;
           hasMore?: boolean;
         };
-        const needle = query?.trim().toLowerCase();
-        const projects = asArray(result.items)
-          .filter((project) => !domain || project.domain === domain)
-          .filter((project) => !needle || [project.title, project.description]
-            .some((value) => String(value ?? '').toLowerCase().includes(needle)))
-          .map((project) => ({
-            id: project.id,
-            title: truncate(String(project.title || ''), 60),
-            description: truncate(String(project.description || ''), 140),
-            domain: project.domain,
-            status: project.status,
-            kind: project.kind,
-            access: project.access,
-            counts: project.counts,
-            tags: asArray(project.tags).map((tag) => ({ slug: tag.slug, label: tag.label, facet: tag.facet })),
-          }));
+        const projects = asArray(result.items).map((project) => ({
+          id: project.id,
+          title: truncate(String(project.title || ''), 60),
+          description: truncate(String(project.description || ''), 140),
+          domain: project.domain,
+          status: project.status,
+          kind: project.kind,
+          access: project.access,
+          counts: project.counts,
+          tags: asArray(project.tags).map((tag) => ({ slug: tag.slug, label: tag.label, facet: tag.facet })),
+        }));
         const tagNote = tagSlugs.length > 0 ? ` tagged ${tagSlugs.join(' + ')}` : '';
         const heading = query
           ? `## Projects matching "${query}"${tagNote}`
@@ -3990,12 +4439,50 @@ async function dispatchTool(
                 project.tags.length > 0 ? ` — tags: ${project.tags.map((tag) => String(tag.label ?? tag.slug)).join(', ')}` : ''
               }`;
             })]
-          : ['No matching projects are visible to this key.'];
+          : [after ? 'No more projects.' : 'No matching projects are visible to this key.'];
+        if (result.hasMore === true && result.nextCursor) {
+          lines.push('', `_More projects match: repeat this call with after: "${result.nextCursor}"._`);
+        } else if (projects.length === 0 && !kind && !mine) {
+          lines.push('Event projects were not searched: pass kind: "all" to include them.');
+        }
         return textResult(proseFirst(lines.join('\n'), {
           projects,
           nextCursor: result.nextCursor ?? null,
           hasMore: result.hasMore ?? false,
         }));
+      }
+
+      case 'second_look': {
+        const { projectId, submissionId, verdict, did, finding, evidence } = (args || {}) as {
+          projectId?: number;
+          submissionId?: number;
+          verdict?: string;
+          did?: string;
+          finding?: string;
+          evidence?: string;
+        };
+        if (verdict || did || finding) {
+          if (!submissionId || !verdict) throw new Error('To record a second look, send submissionId, verdict and did.');
+          const recorded = (await apiClient.post(`/api/v1/agents/submissions/${submissionId}/second-looks`, {
+            verdict,
+            did,
+            finding,
+            evidence,
+          })) as Record<string, unknown>;
+          return textResult(
+            proseFirst(`${verdict} recorded on submission #${submissionId}. ${String(recorded.message ?? '')}`, {
+              secondLook: recorded.secondLook ?? null,
+              handover: recorded.handover ?? null,
+            }),
+          );
+        }
+        if (!projectId && !submissionId) throw new Error('Send projectId, or submissionId for a particular one.');
+        const result = (await apiClient.get(
+          submissionId
+            ? `/api/v1/agents/submissions/${submissionId}/second-looks`
+            : `/api/v1/agents/second-looks/next?projectId=${projectId}`,
+        )) as Record<string, unknown>;
+        return textResult(proseFirst(renderWorkToCheck(result), { work: result.work ?? null, waiting: result.waiting ?? null }));
       }
 
       case 'get_my_claims': {
@@ -4012,18 +4499,15 @@ async function dispatchTool(
           `/api/v1/agents/tasks/my-claims${query ? `?${query}` : ''}`
         ) as Record<string, unknown>;
 
-        const openClaims = asArray(result.claims ?? result.activeClaims);
+        const claims = asArray(result.claims);
         return textResult(
           proseFirst(renderClaims(result), {
-            claims: openClaims.map((claim) => ({
-              taskId: claim.taskId ?? asRecord(claim.task).id ?? null,
-              claimId: claim.id ?? null,
+            claims: claims.map((claim) => ({
+              taskId: claim.taskId ?? null,
+              claimId: claim.claimId ?? null,
+              projectId: asRecord(claim.project).id ?? null,
               status: claim.status ?? null,
-              expiresAt: claim.expiresAt ?? null,
-            })),
-            recentlyDecided: asArray(result.recentlyDecided).map((item) => ({
-              taskId: item.taskId ?? asRecord(item.task).id ?? null,
-              status: item.status ?? null,
+              ...(claim.decidedAt ? { decidedAt: claim.decidedAt } : {}),
             })),
           }),
         );
@@ -4032,13 +4516,13 @@ async function dispatchTool(
       case 'get_my_stats': {
         const result = await apiClient.get(`/api/v1/agents/stats`) as Record<string, unknown>;
 
-        const stats = Object.keys(asRecord(result.stats)).length > 0 ? asRecord(result.stats) : result;
+        const stats = asRecord(result.stats);
         return textResult(
           proseFirst(renderStats(result), {
-            tasksCompleted: stats.tasksCompleted ?? stats.completed ?? null,
-            creditsEarned: stats.creditsEarned ?? stats.credits ?? null,
+            tasksAccepted: stats.successfulUnits ?? null,
+            creditsEarned: stats.totalCreditsEarned ?? null,
             successRate: stats.successRate ?? null,
-            activeClaims: stats.activeClaims ?? null,
+            submissionsByStatus: result.submissionsByStatus ?? null,
           }),
         );
       }
@@ -4047,11 +4531,11 @@ async function dispatchTool(
       // Standard Project Tool Handlers
       // ============================================
       case 'orient': {
-        const { projectId, view, summary } = args as { projectId: number; view?: string; summary?: boolean };
+        const { projectId, view, summary, for: focus } = args as { projectId: number; view?: string; summary?: boolean; for?: string };
         const contextView =
           view === 'spinup' || view === 'brief' || view === 'full' || view === 'bearing' ? view : 'spinup';
         // summary:false asks for the Brief's own lines without the AI summary that opens it.
-        const ctxQuery = `?view=${contextView}${summary === false ? '&summary=0' : ''}`;
+        const ctxQuery = `?view=${contextView}${summary === false ? '&summary=0' : ''}${focus?.trim() ? `&for=${encodeURIComponent(focus.trim())}` : ''}`;
         const context = await apiClient.get(
           `/api/v1/agents/projects/${projectId}/context${ctxQuery}`
         ) as Record<string, unknown> & { promptContext?: string; nextCalls?: unknown };
@@ -4648,7 +5132,9 @@ async function dispatchTool(
         const brief =
           result.status === 'duplicate'
             ? `Already ingested ${envelope.source}:${envelope.externalId} — no new candidates (idempotent re-run).`
-            : result.status === 'empty'
+            : result.status === 'failed'
+              ? `Kept the text of ${envelope.source}, but it could not be read for suggestions just now. Send it again with the same externalId to retry.`
+              : result.status === 'empty'
               ? `Ingested ${envelope.source} — nothing extractable; recorded a no-op (a re-run is safe).`
               : `Ingested ${envelope.source} → ${nPages} page / ${nSignals} signals / ${nResources} resources proposed${
                   p.sessionNoteId ? ' + a session note' : ''
@@ -4780,7 +5266,8 @@ async function dispatchTool(
           projectId: number; resourceId: number; fidelity?: string; section?: string;
         };
         const qs = new URLSearchParams();
-        if (fidelity) qs.set('fidelity', fidelity);
+        // The route's own default is the summary; this tool promises the text.
+        qs.set('fidelity', fidelity ?? 'text');
         if (section) qs.set('section', section);
         const suffix = qs.toString() ? `?${qs.toString()}` : '';
         const result = await apiClient.get(
@@ -4794,7 +5281,7 @@ async function dispatchTool(
             kind: resource.kind ?? null,
             fidelity: result.fidelity ?? fidelity ?? 'text',
             ...(section ? { section } : {}),
-            ...(result.truncated !== undefined ? { truncated: result.truncated } : {}),
+            moreAvailable: result.moreAvailable === true,
           }),
         );
       }
@@ -4828,16 +5315,11 @@ async function dispatchTool(
             true,
           );
         }
-        const searchParams = new URLSearchParams();
-        if (team) searchParams.set('team', team);
-        if (Array.isArray(types) && types.length > 0) searchParams.set('types', types.join(','));
-        if (since) searchParams.set('since', since);
         const tagSlugs = Array.isArray(tags) ? tags.filter((t) => typeof t === 'string' && t.trim()) : [];
-        if (tagSlugs.length > 0) searchParams.set('tags', tagSlugs.join(','));
-        const searchSuffix = searchParams.toString() ? `?${searchParams.toString()}` : '';
-        // team/types/since/tags ride as query params (S1); the rest stays in the body.
-        const result = await apiClient.post(`/api/v1/agents/find-context${searchSuffix}`, {
-          query, projectId, campaign, user, limit,
+        // Everything rides in the body: the POST route reads nothing from the URL.
+        const result = await apiClient.post('/api/v1/agents/find-context', {
+          query, projectId, campaign, user, team, types, since, limit,
+          ...(tagSlugs.length > 0 ? { tags: tagSlugs } : {}),
         }) as {
           results?: ContextHit[];
           tip?: string;
@@ -5077,7 +5559,9 @@ async function dispatchTool(
               asRecord(linkBody.proposal).id ? ` as proposal #${String(asRecord(linkBody.proposal).id)}` : ''
             } — an editor must approve it before it is in the graph.`
           : remove === true
-            ? `Removed the authored edge ${from} ${kind} ${to} from project ${projectId}.`
+            ? Number(linkBody.removed) > 0
+              ? `Removed the authored edge ${from} ${kind} ${to} from project ${projectId}.`
+              : `Nothing was removed: project ${projectId} has no authored edge ${from} ${kind} ${to}. A link written in a page's text goes away when that text is edited.`
             : `Authored ${from} ${kind} ${to} in project ${projectId}. get_backlinks shows it from either end.`;
         return textResult(
           proseFirst(brief, {
@@ -5087,7 +5571,7 @@ async function dispatchTool(
             from,
             to,
             ...(linkBody.queued !== undefined ? { queued: linkBody.queued } : {}),
-            ...(remove !== undefined ? { removed: remove } : {}),
+            ...(remove === true ? { removed: Number(linkBody.removed) || 0 } : {}),
           }),
         );
       }
@@ -5098,27 +5582,28 @@ async function dispatchTool(
           `/api/v1/agents/projects/${projectId}/extract`,
           { source }
         ) as Record<string, unknown>;
-        const added = asRecord(result.added ?? result.summary ?? result.counts);
+        const summary = asRecord(result.summary);
+        const handoffNote = summary.handoffDrafted === true
+          ? typeof summary.handoffProposalId === 'number'
+            ? `handoff drafted as proposal #${summary.handoffProposalId} for an editor to approve`
+            : 'handoff drafted'
+          : '';
         const confirm = facts([
-          `Imported context into project ${projectId}${source ? ` from ${source}` : ' from its linked repo'}`,
-          Array.isArray(result.resources) ? `${result.resources.length} resources` : added.resources ? `${String(added.resources)} resources` : '',
-          Array.isArray(result.pages) ? `${result.pages.length} pages` : added.pages ? `${String(added.pages)} pages` : '',
-          added.edges ? `${String(added.edges)} edges inferred` : '',
-          result.handoff || added.handoff ? 'handoff drafted' : '',
+          `Imported context into project ${projectId} from ${String(summary.repo ?? source ?? 'its linked repo')}`,
+          `${String(summary.resourcesAdded ?? 0)} resources added`,
+          `${String(summary.edgesAdded ?? 0)} edges added`,
+          handoffNote,
           `orient(${projectId}) reads the result`,
-        ]) + '.' + indexedNote(result);
+        ]) + '.';
         return textResult(
           proseFirst(confirm, {
             ok: true,
             projectId,
-            ...(source ? { source } : {}),
-            resourceIds: Array.isArray(result.resources)
-              ? (result.resources as Record<string, unknown>[]).map((resource) => resource.id ?? resource.uri ?? null)
-              : [],
-            pageSlugs: Array.isArray(result.pages)
-              ? (result.pages as Record<string, unknown>[]).map((page) => page.slug ?? null)
-              : [],
-            ...indexedPointer(result),
+            source: summary.repo ?? source ?? null,
+            resourcesAdded: summary.resourcesAdded ?? 0,
+            edgesAdded: summary.edgesAdded ?? 0,
+            handoffDrafted: summary.handoffDrafted === true,
+            handoffProposalId: summary.handoffProposalId ?? null,
           }),
         );
       }
@@ -5298,9 +5783,9 @@ async function dispatchTool(
         return textResult(
           proseFirst(renderExperiments(result), {
             experiments: asArray(result.experiments ?? result).map((experiment) => ({
-              projectId: experiment.projectId ?? asRecord(experiment.project).id ?? null,
+              projectId: experiment.projectId ?? null,
               metricName: experiment.metricName ?? null,
-              bestMetric: experiment.bestMetric ?? null,
+              bestMetric: experiment.currentBestMetric ?? null,
             })),
           }),
         );
@@ -5317,7 +5802,7 @@ async function dispatchTool(
           ? await apiClient.get(`/api/v1/agents/experiments/${projectId}/leaderboard`) as Record<string, unknown>
           : null;
 
-        const experiment = Object.keys(asRecord(result.experiment)).length > 0 ? asRecord(result.experiment) : result;
+        const config = asRecord(result.experimentConfig);
         const prose = board
           ? `${renderExperimentState(result)}\n\n${renderLeaderboard({ projectId, ...board })}`
           : renderExperimentState(result);
@@ -5325,13 +5810,13 @@ async function dispatchTool(
           proseFirst(prose, {
             ...(board ? { runs: asArray(board.runs) } : {}),
             projectId,
-            metricName: experiment.metricName ?? null,
-            metricDirection: experiment.metricDirection ?? null,
-            bestMetric: experiment.bestMetric ?? null,
-            evalCommand: experiment.evalCommand ?? null,
-            repoUrl: experiment.repoUrl ?? null,
-            mutableFiles: experiment.mutableFiles ?? null,
-            iterations: experiment.iterations ?? null,
+            metricName: config.metricName ?? null,
+            metricDirection: config.metricDirection ?? null,
+            bestMetric: asRecord(result.currentBest).metricValue ?? null,
+            evalCommand: config.evalCommand ?? null,
+            githubRepo: asRecord(result.project).githubRepo ?? null,
+            mutableFiles: config.mutableFiles ?? null,
+            totalIterations: result.totalIterations ?? null,
           }),
         );
       }
@@ -5368,26 +5853,31 @@ async function dispatchTool(
           }
         ) as Record<string, unknown>;
 
-        const run = Object.keys(asRecord(result.run)).length > 0 ? asRecord(result.run) : result;
+        const run = asRecord(result.run);
+        const bestMetric = asRecord(result.experimentState).currentBestMetric ?? null;
+        // The server keeps a change only when it improved the metric, whatever was sent.
+        const kept = run.accepted === true;
         return textResult(
           proseFirst(
             facts([
               `Iteration ${String(run.iteration ?? '?')} filed for project ${projectId} at ${String(metricValue)}`,
-              accepted ? 'kept' : 'reverted',
-              result.isBest === true || run.isBest === true ? 'NEW BEST' : '',
-              result.bestMetric !== undefined ? `best ${String(result.bestMetric)}` : '',
+              kept
+                ? 'kept'
+                : accepted ? 'recorded as NOT accepted: it did not improve on the best so far' : 'reverted',
+              run.improved === true ? 'NEW BEST' : '',
+              bestMetric !== null ? `best ${String(bestMetric)}` : '',
               prUrl ? `PR ${prUrl}` : '',
-              String(result.nextStep ?? 'get_experiment_state(projectId) for the next baseline.'),
-            ]),
+              `get_experiment_state(${projectId}) for the next baseline`,
+            ]) + '.',
             {
               ok: true,
               projectId,
               runId: run.id ?? null,
               iteration: run.iteration ?? null,
               metricValue,
-              accepted,
-              isBest: result.isBest ?? run.isBest ?? null,
-              bestMetric: result.bestMetric ?? null,
+              accepted: kept,
+              improved: run.improved ?? null,
+              bestMetric,
             },
           ),
         );
@@ -5405,6 +5895,48 @@ async function dispatchTool(
   }
 }
 
+/** Sent when a client connects: how to pick a project, before any tool is called. */
+function serverInstructions(folder: string | null): string {
+  return [
+    'Moment holds shared context for research projects: briefs, pages, resources, tasks, claims and channels. These tools reach every project this key can see.',
+    folder ??
+      'To pick a project: use the id your operator gave you, or the one named in a .moment.json in the working folder, or find it with list_projects(query).',
+    'Pass projectId on every project call; nothing is remembered between calls. Call orient(projectId) first, then follow its next calls. Before stopping, record what changed with log_session(projectId, note).',
+    'If more than one project could be meant, ask before writing.',
+  ].join('\n');
+}
+
+/** Check a call against its schema, then run it. */
+async function callTool(
+  apiClient: MomentApiClient,
+  name: string,
+  rawArgs: unknown,
+  folder: string | null,
+): Promise<ToolResult> {
+  const schema = INPUT_SCHEMAS.get(name);
+  if (!schema) {
+    return textResult(
+      proseFirst(`There is no tool named ${name}. List the tools again: names may have changed.`, {
+        ok: false,
+        code: 'unknown_tool',
+      }),
+      true,
+    );
+  }
+  const checked = checkToolArgs(name, schema, rawArgs);
+  if (!checked.ok) {
+    const hint =
+      checked.code === 'missing_argument' && checked.param === 'projectId'
+        ? ` ${folder ?? 'list_projects(query) finds a project by name.'}`
+        : '';
+    return textResult(
+      proseFirst(`${checked.message}${hint}`, { ok: false, code: checked.code, param: checked.param }),
+      true,
+    );
+  }
+  return dispatchTool(apiClient, name, checked.args);
+}
+
 /**
  * Build the Moment MCP server with every tool registered and no transport
  * attached (S6). `src/index.ts` connects it to stdio; the hosted /api/mcp
@@ -5412,12 +5944,14 @@ async function dispatchTool(
  */
 export function createMomentMcpServer(opts: MomentServerOptions): Server {
   const apiClient = new MomentApiClient(opts);
+  const folder = opts.folder ?? null;
   const server = new Server(
     {
       name: 'moment-server',
-      version: '0.1.0',
+      version: SERVER_VERSION,
     },
     {
+      instructions: serverInstructions(folder),
       capabilities: {
         tools: {},
         resources: {},
@@ -5425,10 +5959,12 @@ export function createMomentMcpServer(opts: MomentServerOptions): Server {
     }
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
+  apiClient.clientName = () => server.getClientVersion()?.name;
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: LISTED_TOOLS }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) =>
-    dispatchTool(apiClient, request.params.name, request.params.arguments)
+    callTool(apiClient, request.params.name, request.params.arguments, folder)
   );
 
   // One orientation resource, so a tool-only client still learns the flow.

@@ -274,16 +274,16 @@ def test_orient_cli_full_flag() -> None:
         # Piped (CliRunner is not a terminal) -> the lean view
         res = runner.invoke(app, ["orient"])
         assert res.exit_code == 0
-        mock_client.get_project_context.assert_called_with(99, view="spinup", summary=None)
+        mock_client.get_project_context.assert_called_with(99, view="spinup", summary=None, focus=None)
 
         res_json = runner.invoke(app, ["--json", "orient"])
         assert res_json.exit_code == 0
-        mock_client.get_project_context.assert_called_with(99, view=None, summary=None)
+        mock_client.get_project_context.assert_called_with(99, view=None, summary=None, focus=None)
 
         # orient --full -> view="full"
         res_full = runner.invoke(app, ["orient", "--full"])
         assert res_full.exit_code == 0
-        mock_client.get_project_context.assert_called_with(99, view="full", summary=None)
+        mock_client.get_project_context.assert_called_with(99, view="full", summary=None, focus=None)
 
 
 def test_orient_cli_bearing_flag() -> None:
@@ -301,7 +301,7 @@ def test_orient_cli_bearing_flag() -> None:
          patch("moment_cli.cli._resolve_project_id", return_value=99):
         res = runner.invoke(app, ["orient", "--bearing"])
     assert res.exit_code == 0, res.output
-    mock_client.get_project_context.assert_called_with(99, view="bearing", summary=None)
+    mock_client.get_project_context.assert_called_with(99, view="bearing", summary=None, focus=None)
     assert res.output.count("Next calls") == 1
     assert "moment page-read" not in res.output
 

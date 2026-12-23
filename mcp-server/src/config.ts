@@ -25,11 +25,12 @@ function parseArgs(argv: string[]): Record<string, ArgValue> {
       continue;
     }
 
-    const [flag, inlineValue] = token.split('=', 2);
-    const key = flag.slice(2);
+    // Only the first "=" separates; the value may contain more.
+    const equals = token.indexOf('=');
+    const key = token.slice(2, equals === -1 ? undefined : equals);
 
-    if (inlineValue !== undefined) {
-      args[key] = inlineValue;
+    if (equals !== -1) {
+      args[key] = token.slice(equals + 1);
       continue;
     }
 

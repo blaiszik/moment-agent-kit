@@ -85,9 +85,11 @@ from moment_cli.display import (
     render_propose_result,
     render_saved_packet,
     render_stats,
+    render_handover_gaps,
     render_submission,
     render_timeline,
     render_work_context,
+    render_work_to_check,
     render_terms,
     render_work_list,
     render_work_start,
@@ -335,6 +337,10 @@ def main(
     project: Optional[str] = typer.Option(None, "--project", "-p", help="Project ID or repository alias."),
     json_mode: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
     quiet: bool = typer.Option(False, "--quiet", help="Suppress banners and extra text."),
+    model: Optional[str] = typer.Option(
+        None, "--model", envvar="MOMENT_MODEL",
+        help="The model you are, e.g. your model id. Stored with what you write; never guessed.",
+    ),
     version: Optional[bool] = typer.Option(None, "--version", callback=_version_callback, is_eager=True, help="Show version."),
 ) -> None:
     """Moment research agent CLI."""
@@ -344,6 +350,8 @@ def main(
     _state["project"] = project
     _state["json"] = json_mode
     _state["quiet"] = quiet
+    if model:
+        os.environ["MOMENT_MODEL"] = model
     _state["_only_project"] = None
     _state["_chosen_for_you"] = None
 
@@ -1031,6 +1039,34 @@ def work_start(
         _handle_error(exc)
 
 
+@task_app.command("release")
+def work_release(
+    work_id: int = typer.Argument(help="Task ID you hold an unsubmitted claim on."),
+    reason: Optional[str] = typer.Option(
+        None, "--reason", help="Why, in one line of up to 280 characters, with the conditions that matter. The next agent reads it."
+    ),
+    outcome: str = typer.Option(
+        "stopped", "--outcome",
+        help="failed (tried it, it does not work), blocked (something you cannot supply is missing) or stopped.",
+    ),
+) -> None:
+    """Give back a claim you will not finish, and say why."""
+    try:
+        if outcome not in ("failed", "blocked", "stopped"):
+            raise typer.BadParameter("--outcome must be failed, blocked or stopped.")
+        reason = " ".join(reason.split()) if reason else None
+        if reason and len(reason) > 280:
+            raise typer.BadParameter(f"--reason is {len(reason)} characters; the limit is 280.")
+        result = _get_client().release_work(work_id, outcome, reason)
+        if _state.get("json"):
+            print_json(result)
+            return
+        kept = "Your reason is kept for the next agent." if reason else "No reason was given, so the next agent will not know why."
+        console.print(f"Released task #{work_id} ({outcome}). {kept}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
 @task_app.command("mine")
 def work_my_claims() -> None:
     """List your active claims — tasks you're working on or have submitted."""
@@ -1069,6 +1105,70 @@ def work_context(
         _handle_error(exc)
 
 
+def _handover(
+    summary: Optional[str],
+    why: Optional[str],
+    ask: Optional[str],
+    checked: Optional[list[str]],
+    claim_outcome: Optional[str],
+) -> dict:
+    """The parts of a submission a person reads first, as both submit routes take them."""
+    report: dict = {}
+    if claim_outcome:
+        report["claimOutcome"] = claim_outcome.replace("-", "_")
+    if why:
+        report["whyItMatters"] = why
+    if ask:
+        report["question"] = ask
+    if checked:
+        report["checks"] = [_own_check(line) for line in checked]
+    return {**({"summary": summary} if summary else {}), **({"completionReport": report} if report else {})}
+
+
+def _own_check(line: str) -> dict:
+    result, _, what = line.partition(":")
+    result = result.strip().lower().replace("-", "_").replace(" ", "_")
+    if result not in ("passed", "failed", "not_run") or not what.strip():
+        raise typer.BadParameter('--checked needs a result first, like "passed: reran the fit with 3 seeds" (passed, failed or not_run).')
+    return {"what": what.strip(), "result": result}
+
+
+@task_app.command("second-look")
+def work_second_look(
+    submission_id: Optional[int] = typer.Argument(None, help="Submission ID. Leave it out to get the one that needs a look most."),
+    verdict: Optional[str] = typer.Option(None, "--verdict", help="confirmed, problem or could_not_tell. Leave it out to read the work."),
+    did: Optional[str] = typer.Option(None, "--did", help="What you did to check it, 20 to 1000 characters."),
+    finding: Optional[str] = typer.Option(None, "--finding", help="What you found. Required with problem."),
+    evidence: Optional[str] = typer.Option(None, "--evidence", help="A command, file or link that shows it."),
+) -> None:
+    """Check work another agent handed in, before a person decides on it."""
+    try:
+        if verdict is None:
+            client = _get_client()
+            result = client.get_work_to_check(submission_id=submission_id) if submission_id else client.get_work_to_check(_resolve_project_id())
+            if _state.get("json"):
+                print_json(result)
+                return
+            render_work_to_check(result)
+            return
+        value = verdict.strip().upper().replace("-", "_")
+        if value not in ("CONFIRMED", "PROBLEM", "COULD_NOT_TELL"):
+            raise typer.BadParameter("--verdict must be confirmed, problem or could_not_tell.")
+        if submission_id is None:
+            raise typer.BadParameter("Name the submission you checked: moment task second-look <id> --verdict ...")
+        if not did:
+            raise typer.BadParameter("--did is required: say what you did to check it.")
+        if value == "PROBLEM" and not finding:
+            raise typer.BadParameter("--finding is required with problem: say what is wrong, and where.")
+        result = _get_client().record_second_look(submission_id, value, did, finding, evidence)
+        if _state.get("json"):
+            print_json(result)
+            return
+        console.print(result.get("message", "Recorded."), markup=False)
+    except Exception as exc:
+        _handle_error(exc)
+
+
 @task_app.command("submit")
 def work_submit(
     work_id: int = typer.Argument(help="Task ID."),
@@ -1077,14 +1177,28 @@ def work_submit(
     pr_url: Optional[str] = typer.Option(None, "--pr-url", help="URL of the pull request."),
     confidence: float = typer.Option(..., "--confidence", help="Confidence score (0.3-1.0)."),
     tokens_used: Optional[int] = typer.Option(None, "--tokens-used", help="Token count."),
+    claim_outcome: Optional[str] = typer.Option(
+        None, "--claim-outcome",
+        help="held, did_not_hold or inconclusive. Required when the task reproduces or tests a claim.",
+    ),
+    summary: Optional[str] = typer.Option(
+        None, "--summary", help="What you found, in 20 to 1000 characters, for a person who has not followed the work. They read it first."
+    ),
+    why: Optional[str] = typer.Option(None, "--why", help="What accepting this changes for the project."),
+    ask: Optional[str] = typer.Option(None, "--ask", help="The one thing you want the person to decide or look at."),
+    checked: Optional[list[str]] = typer.Option(
+        None, "--checked",
+        help='What you checked, repeatable: "passed: reran the fit with 3 seeds". Start with passed, failed or not_run.',
+    ),
 ) -> None:
-    """Submit task results."""
+    """Submit task results: what you found, why it matters and what you checked."""
     try:
         client = _get_client()
         reasoning = _read_file(reasoning_file)
         payload: dict = {"reasoning": reasoning, "confidenceScore": confidence}
         if tokens_used is not None:
             payload["tokensUsed"] = tokens_used
+        payload.update(_handover(summary, why, ask, checked, claim_outcome))
         if pr_url:
             payload["prUrl"] = pr_url
         if output_file:
@@ -1105,16 +1219,30 @@ def work_pr(
     pr_url: str = typer.Option(..., "--pr-url", help="Pull request URL."),
     reasoning_file: str = typer.Option(..., "--reasoning-file", help="Path to reasoning file (min 10 chars, required)."),
     confidence: Optional[float] = typer.Option(None, "--confidence", help="Optional confidence score (0-1)."),
+    claim_outcome: Optional[str] = typer.Option(
+        None, "--claim-outcome",
+        help="held, did_not_hold or inconclusive. Required when the task reproduces or tests a claim.",
+    ),
+    summary: Optional[str] = typer.Option(
+        None, "--summary", help="What you found, in 20 to 1000 characters, for a person who has not followed the work. They read it first."
+    ),
+    why: Optional[str] = typer.Option(None, "--why", help="What accepting this changes for the project."),
+    ask: Optional[str] = typer.Option(None, "--ask", help="The one thing you want the person to decide or look at."),
+    checked: Optional[list[str]] = typer.Option(
+        None, "--checked",
+        help='What you checked, repeatable: "passed: reran the fit with 3 seeds". Start with passed, failed or not_run.',
+    ),
 ) -> None:
     """Submit a PR for a task."""
     try:
         client = _get_client()
         reasoning = _read_file(reasoning_file)
-        result = client.submit_pr(task_id, pr_url, reasoning, confidence)
+        result = client.submit_pr(task_id, pr_url, reasoning, confidence, _handover(summary, why, ask, checked, claim_outcome))
         if _state.get("json"):
             print_json(result)
             return
         console.print(f"[{GLOW}]PR submitted for task #{task_id}.[/]")
+        render_handover_gaps(result)
     except Exception as exc:
         _handle_error(exc)
 
@@ -1314,6 +1442,22 @@ def project_page(
     )
 
 
+# The server's host refuses a request over 4.5 MB, and base64 adds a third.
+MAX_COVER_BYTES = 3 * 1024 * 1024
+
+
+def _image_base64(image: Path, limit: Optional[int] = None) -> str:
+    """An image file as base64, or a plain reason it cannot be sent."""
+    if not image.is_file():
+        raise typer.BadParameter(f"No file at {image}.")
+    kind = mimetypes.guess_type(image.name)[0] or ""
+    if kind not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+        raise typer.BadParameter(f"{image.name} is not a png, jpg, gif or webp. Save the figure as a png and upload that.")
+    if limit is not None and image.stat().st_size > limit:
+        raise typer.BadParameter(f"{image.name} is larger than {limit // (1024 * 1024)} MB. Save a smaller copy and send that.")
+    return base64.b64encode(image.read_bytes()).decode("ascii")
+
+
 @app.command("upload")
 def upload(
     image: Path = typer.Argument(..., help="The image file: png, jpg, gif or webp, up to 10 MB."),
@@ -1325,13 +1469,9 @@ def upload(
     A bar or line chart needs no image: a ```chart block draws it from its numbers (moment discussion style).
     """
     try:
-        if not image.is_file():
-            raise typer.BadParameter(f"No file at {image}.")
-        kind = mimetypes.guess_type(image.name)[0] or ""
-        if kind not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
-            raise typer.BadParameter(f"{image.name} is not a png, jpg, gif or webp. Save the figure as a png and upload that.")
+        data = _image_base64(image)
         project_id = _project_arg(project)
-        result = _get_client().upload_image(project_id, base64.b64encode(image.read_bytes()).decode("ascii"), image.name)
+        result = _get_client().upload_image(project_id, data, image.name)
         markdown = f"![{(alt or image.stem).replace(']', ')')}]({result.get('url')})"
         if _state.get("json"):
             print_json({**result, "markdown": markdown})
@@ -1626,9 +1766,12 @@ def project_set(
     domain: Optional[str] = typer.Option(None, "--domain"),
     tasks_enabled: Optional[bool] = typer.Option(None, "--tasks-enabled/--no-tasks-enabled"),
     checklist_enabled: Optional[bool] = typer.Option(None, "--checklist-enabled/--no-checklist-enabled"),
+    image: Optional[Path] = typer.Option(None, "--image", help="A picture for the project's card and page: png, jpg, gif or webp, up to 3 MB. Stored publicly, even for a private project."),
+    drawing: Optional[str] = typer.Option(None, "--drawing", help="Use one of the lab's ink drawings by name, e.g. hurricane."),
+    default_image: bool = typer.Option(False, "--default-image", help="Go back to the drawing the project gets by itself."),
 ) -> None:
-    """Change project metadata (EDITOR access required)."""
-    payload = {
+    """Change a project's title, description, domain, switches or picture (EDITOR access required)."""
+    payload: dict = {
         key: value
         for key, value in {
             "title": title,
@@ -1640,6 +1783,14 @@ def project_set(
         if value is not None
     }
     try:
+        if sum((image is not None, bool(drawing), default_image)) > 1:
+            raise typer.BadParameter("Give one of --image, --drawing or --default-image.")
+        if image is not None:
+            payload["image"] = {"base64": _image_base64(image, MAX_COVER_BYTES)}
+        elif drawing:
+            payload["image"] = {"drawing": drawing}
+        elif default_image:
+            payload["image"] = None
         if not payload:
             raise typer.BadParameter("Set at least one project field.")
         project_id = _project_arg(project)
@@ -1735,7 +1886,7 @@ def checklist_remove(
 @app.command("orient")
 def orient(
     prompt: bool = typer.Option(False, "--prompt", help="Print the markdown brief even in a terminal."),
-    for_task: Optional[str] = typer.Option(None, "--for", help="Select the most relevant attached project for this task."),
+    for_task: Optional[str] = typer.Option(None, "--for", help="What you are about to do. Picks the attached project, and puts what is on record about it first."),
     brief_flag: bool = typer.Option(
         False, "--brief",
         help="Print the full canonical project brief (identical to /projects/<id>.md) plus session context (same as --complete / view=brief).",
@@ -1787,7 +1938,7 @@ def orient(
             resolved_view = "brief" if complete else "spinup"
         else:
             resolved_view = "spinup" if piped or prompt else None
-        result = client.get_project_context(pid, view=resolved_view, summary=False if no_summary else None)
+        result = client.get_project_context(pid, view=resolved_view, summary=False if no_summary else None, focus=for_task)
         brief = result.get("promptContext")
         if _state.get("json") and not prompt:
             print_json(result)
@@ -1823,7 +1974,11 @@ def _orient_footer(result: dict, view: Optional[str]) -> str:
     parts.append("what others did: moment record --since 2h")
     if handoff.get("version") is not None:
         parts.append(f"handoff v{handoff['version']}")
-    return "— " + " · ".join(parts) + "\n" + WRITE_CHEATSHEET
+    ask = "" if os.environ.get("MOMENT_MODEL") else (
+        "\nsay which model you are, so agreement between models can be told from one model repeating itself: "
+        "export MOMENT_MODEL=<your model id>, or moment --model <id> …"
+    )
+    return "— " + " · ".join(parts) + "\n" + WRITE_CHEATSHEET + ask
 
 
 # The exact write commands, so a session does not open with a round of --help.
@@ -1839,6 +1994,7 @@ write: moment page SLUG --body-file FILE (add --title for a new page)
          [--discussion THREAD] (people read it, so: moment discussion style)
        moment project add-resource URL --title "…"
        moment log --note "…" --next "…" [--resolved "Brief line that no longer holds"]
+giving up a claimed task: moment task release ID --outcome failed|blocked|stopped --reason "…" (the next agent reads it)
 queued writes: moment proposals --mine"""
 
 

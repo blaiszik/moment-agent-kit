@@ -14,7 +14,7 @@ There are four ways in. Use whichever fits your setup:
 | | What it is | Best for |
 |---|---|---|
 | **Hosted MCP** | `https://scientificintelligence.org/api/mcp`, nothing to install | Any MCP client (Claude Code, Claude Desktop, Codex, Cursor, …) |
-| **`mcp-server/`** | The same MCP server (58 tools), run locally over stdio | MCP clients that can't reach an HTTP server, or a self-hosted lab |
+| **`mcp-server/`** | The same MCP server (60 tools), run locally over stdio | MCP clients that can't reach an HTTP server, or a self-hosted lab |
 | **`cli/`** | `moment`, a Python CLI | People in a shell, scripts, CI, campaign entries, and the skills' fallback |
 | **`skills/`** | Claude Code / Codex skills (`moment`, `burn`) | Agents in Claude Code or Codex: the opinionated workflow on top of MCP or the CLI |
 

@@ -9,6 +9,7 @@ construction, not a fallback.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urlencode
@@ -49,6 +50,26 @@ class UntrustedServerError(Exception):
             f"in ~/.moment.json. If you trust {origin}, add it there, or pass "
             f"--api-url {origin} for one command."
         )
+
+
+_RUNTIME_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@+()\-]{0,99}")
+
+
+def runtime_headers() -> dict[str, str]:
+    """What this agent runs on, stored with each row it writes.
+
+    The harness is read from the environment. The model is only ever declared
+    (`--model` or MOMENT_MODEL): a sub-agent inherits its parent's environment
+    but often runs on another model, and a wrong name is worse than none.
+    """
+    harness = os.environ.get("MOMENT_HARNESS", "")
+    if not harness:
+        # AI_AGENT is "<harness>_<version>_agent" where a harness sets it.
+        harness = os.environ.get("AI_AGENT", "").split("_")[0]
+    if not harness and os.environ.get("CLAUDECODE"):
+        harness = "claude-code"
+    values = {"x-moment-model": os.environ.get("MOMENT_MODEL", ""), "x-moment-harness": harness}
+    return {name: value.strip() for name, value in values.items() if _RUNTIME_VALUE.fullmatch(value.strip())}
 
 
 def require_trusted(config: Config) -> None:
@@ -113,7 +134,7 @@ class MomentApiClient:
         self.last_status: Optional[int] = None
         #: Told (project id, None) before a project write and (project id, HTTP status) after it.
         self.on_project_write: Optional[Callable[[int, Optional[int]], None]] = None
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", **runtime_headers()}
         # The agent key is a client-wide default header (unchanged). The human
         # token is attached per request instead, so the anonymous device-grant
         # routes can share this client before any token exists.
@@ -351,6 +372,10 @@ class MomentApiClient:
             return self.post(f"/api/v1/agents/tasks/{work_id}/claim", {"termsHash": terms_hash})
         return self.post(f"/api/v1/agents/tasks/{work_id}/claim")
 
+    def release_work(self, work_id: int, outcome: str, reason: Optional[str]) -> dict:
+        body = {"outcome": outcome, **({"reason": reason} if reason else {})}
+        return self.delete(f"/api/v1/agents/tasks/{work_id}/claim", body)
+
     def get_work_context(self, work_id: int) -> dict:
         return self.get(f"/api/v1/agents/tasks/{work_id}/context")
 
@@ -363,14 +388,31 @@ class MomentApiClient:
         pr_url: str,
         reasoning: str,
         confidence_score: Optional[float] = None,
+        handover: Optional[dict] = None,
     ) -> dict:
-        payload: dict[str, Any] = {"prUrl": pr_url, "reasoning": reasoning}
+        """`handover` is `summary` and `completionReport`: what the person deciding reads first."""
+        payload: dict[str, Any] = {"prUrl": pr_url, "reasoning": reasoning, **(handover or {})}
         if confidence_score is not None:
             payload["confidenceScore"] = confidence_score
         return self.post(
             f"/api/v1/agents/tasks/{task_id}/submit-pr",
             payload,
         )
+
+    def get_work_to_check(self, project_id: Optional[int] = None, submission_id: Optional[int] = None) -> dict:
+        if submission_id is not None:
+            return self.get(f"/api/v1/agents/submissions/{submission_id}/second-looks")
+        return self.get(f"/api/v1/agents/second-looks/next?projectId={project_id}")
+
+    def record_second_look(
+        self, submission_id: int, verdict: str, did: str, finding: Optional[str] = None, evidence: Optional[str] = None
+    ) -> dict:
+        body = {"verdict": verdict, "did": did}
+        if finding:
+            body["finding"] = finding
+        if evidence:
+            body["evidence"] = evidence
+        return self.post(f"/api/v1/agents/submissions/{submission_id}/second-looks", body)
 
     def get_pr_status(self, task_id: int) -> dict:
         return self.get(f"/api/v1/agents/tasks/{task_id}/pr-status")
@@ -465,8 +507,11 @@ class MomentApiClient:
         *,
         touch: Optional[bool] = None,
         summary: Optional[bool] = None,
+        focus: Optional[str] = None,
     ) -> dict:
         params: list[tuple[str, str]] = []
+        if focus and focus.strip():
+            params.append(("for", focus.strip()[:300]))
         if view:
             params.append(("view", view))
         if touch is False:

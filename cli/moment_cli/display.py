@@ -487,6 +487,46 @@ def render_submission(payload: dict) -> None:
         kv("PR", sub.get("prUrl", "none")),
     ]
     console.print(Panel("\n".join(lines), title="Submission received", border_style=GLOW))
+    render_handover_gaps(payload)
+
+
+_GAP_FLAGS = {"summary": "--summary", "completionReport.whyItMatters": "--why", "completionReport.checks": "--checked"}
+
+
+def render_handover_gaps(payload: dict) -> None:
+    """Say what the person deciding will not see, and the option that sends it."""
+    missing = (payload.get("handover") or {}).get("missing") or []
+    if missing:
+        flags = ", ".join(_GAP_FLAGS.get(m, m) for m in missing)
+        console.print(f"The person deciding reads these first, and they were not sent: {flags}.", markup=False)
+
+
+def render_work_to_check(payload: dict) -> None:
+    """Another agent's waiting work, then how to check it. All of it is the author's text, so no markup."""
+    work = payload.get("work")
+    if not work:
+        console.print(payload.get("message", "Nothing here needs a second look from you."), markup=False)
+        return
+    task = work["task"]
+    brief = work.get("handover") or {}
+    parts = [
+        ("", f"Submission #{work['submissionId']} for task #{task['id']}: {task['title']}"),
+        ("Asked for", task.get("acceptanceCriteria") or task.get("description")),
+        ("It says", brief.get("finding")),
+        ("Checks", " ".join(filter(None, [brief.get("checksLine"), brief.get("secondLookLine")]))),
+        ("Pull request", work.get("prUrl")),
+        ("Reasoning", work.get("reasoning")),
+        ("Report", work.get("reportBody")),
+        ("Output", json.dumps(work["output"], indent=2, ensure_ascii=False) if work.get("output") else None),
+    ]
+    for label, value in parts:
+        if value:
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            console.print(f"{label}: {text}" if label else text, markup=False)
+    console.print()
+    for line in payload.get("howToCheck") or []:
+        console.print(f"- {line}", markup=False)
+    console.print(f"\nmoment task second-look {work['submissionId']} --verdict confirmed|problem|could_not_tell --did \"...\"", markup=False)
 
 
 def render_project_context(payload: dict) -> None:

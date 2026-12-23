@@ -23,7 +23,7 @@ Other MCP clients take the same URL and header as JSON: `{ "url": "https://scien
 - **Key:** `--api-key` → `apiKey` in the repository `.moment.json` (warned about, since that file is committed) → `MOMENT_API_KEY` → `MOMENT_MCP_API_KEY` → `MOMENT_MCP_KEY` → `apiKey` in `~/.moment.json` → `.mcp.json`.
 - **Project:** `-p` → `MOMENT_PROJECT` / `MOMENT_PROJECT_ID` → the path and task-hint match in `.moment.json` → `defaultProject` → the only attached project.
 
-The stdio MCP server resolves its server as `--api-url` → `--config` / `MOMENT_MCP_CONFIG` file → `MOMENT_MCP_API_URL` → `MCP_MOMENT_API_URL` → `MOMENT_API_URL` → the lab.
+The stdio MCP server resolves its server as `--api-url` → `--config` / `MOMENT_MCP_CONFIG` file → `MOMENT_MCP_API_URL` → `MCP_MOMENT_API_URL` → `MOMENT_API_URL` → the lab. It reads the nearest `.moment.json` only to tell you which projects the folder is attached to: it never picks the server from it, and never fills in a missing `projectId`.
 
 `moment doctor` checks the whole chain in one screen: binding, key, reachability, authentication, project access, and MCP drift.
 

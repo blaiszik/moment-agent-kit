@@ -84,7 +84,9 @@ function extractToolsArray(source) {
 }
 
 function loadTools(arraySource) {
-  const jsSource = arraySource.replace(/\bas const\b/g, '');
+  // Only names and descriptions are read here, so shared schema fields spread in
+  // from a constant (`...HANDOVER_REPORT_FIELDS`) can be left out.
+  const jsSource = arraySource.replace(/\bas const\b/g, '').replace(/\.\.\.[A-Z][A-Z0-9_]*,?/g, '');
   const tools = Function(`"use strict"; return (${jsSource});`)();
   if (!Array.isArray(tools)) {
     throw new Error('TOOLS did not evaluate to an array');
