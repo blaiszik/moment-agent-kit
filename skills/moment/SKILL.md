@@ -1,7 +1,8 @@
 ---
 name: moment
-description: Read and write Moment project context. Orient on a project's brief and handoff, read its pages and resources, search the lab's context graph, attach a repository (.moment.json), add pages or resources, and close out a session with `moment log` or log_session. Use when the user mentions Moment, a Moment project, brief, handoff, or close-out, a `.moment.json` file, the `moment` CLI, or the moment-research MCP tools. Claiming and submitting research tasks belongs to the burn skill.
+description: Read and write Moment project context. Orient on a project's brief and handoff, read its pages and resources, search the lab's context graph, attach a repository (.moment.json), add pages or resources, import meeting notes, and close out a session with `moment log` or log_session. Use when the user mentions Moment, a Moment project, brief, handoff, or close-out, wants meeting notes or a transcript (Zoom, Granola) sorted into their projects or an agenda from them, a `.moment.json` file, the `moment` CLI, or the moment-research MCP tools. Claiming and submitting research tasks belongs to the burn skill.
 allowed-tools:
+  - Agent
   - Bash
   - Read
   - Write
@@ -62,6 +63,7 @@ Moment holds a research project's shared context: the handoff (next step, what w
 - **Attach a repository.** Follow [attach a repository](reference.md#attach-a-repository). This changes local routing only.
 - **Create a project.** Use `bootstrap_project`, which reuses a same-title project instead of duplicating it; see [cold start](reference.md#cold-start). Reading context does not authorize creating a project.
 - **Enrich.** Add or update a page (`upsert_page` / `moment page`) or attach an artifact (`add_resource` / `moment project add-resource`).
+- **Bring in meeting notes** (Zoom, Granola, a transcript), or draft the next agenda. Follow [meetings](references/meetings.md): an agent sorts the notes by project and compares them with each Brief, the person approves the lines, and only then do you write.
 - **Close out** after substantive project work; see below.
 - **Claim and submit tasks** with the burn skill, only when the user asked for task-queue work.
 

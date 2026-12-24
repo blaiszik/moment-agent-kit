@@ -166,7 +166,7 @@ Enums:
 
 **Evidence you can cite.** `compile_packet(N, question:"…")` / `moment -p N packet "…"`, when the answer must be checkable. Read `caveats`, then cite items by `evidenceId` (such as `PAGE:282` or `SESSION_NOTE:1916`), opening pages and resources with the command each item names. `--save` freezes the set so later edits never change the basis of a decision.
 
-**Drop in a transcript, thread, or PDF.** `ingest_context(N, text, source:"transcript")`, or for a local file `moment ingest paper.pdf` (the CLI extracts a PDF's text). For a PDF at a URL, prefer `add_resource(N, url)` and then `read_resource(…, fidelity:"text")`.
+**Drop in a transcript, thread, or PDF.** `ingest_context(N, text, source:"transcript")`, or for a local file `moment ingest paper.pdf` (the CLI extracts a PDF's text). Notes from a meeting that covered several projects go through [meetings](references/meetings.md) instead. For a PDF at a URL, prefer `add_resource(N, url)` and then `read_resource(…, fidelity:"text")`.
 
 **Add a page.** `upsert_page(N, title, body, slug:"stable-slug")`; set `pinned:true` only for conventions every agent must read. For a figure, `upload_image` then embed `![](url)`. When it replaces an older page, `link_context(N, "page:new", "page:old", "SUPERSEDES")`.
 

@@ -4,8 +4,8 @@ Agent skills that teach Claude Code and Codex how to work with the
 [Moment](https://scientificintelligence.org) context hub. Two skills:
 
 - **`moment`** — the read/write context loop for one project: orient on the Brief, pull pages
-  and resources into context, enrich the graph (pages, resources, links, images), and close
-  out with a handoff. Invoke with `/moment`.
+  and resources into context, enrich the graph (pages, resources, links, images), bring in
+  meeting notes sorted by project, and close out with a handoff. Invoke with `/moment`.
 - **`burn`** — the autonomous contribution loop: `get_tasks → claim_task → get_task_context →
   do the work → enrich → submit_task → log_session`. Supports `--loop`, `--project`,
   `--domain`, `--type`. Invoke with `/burn`. `/burn --checks` re-runs results other people
