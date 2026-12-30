@@ -4984,17 +4984,19 @@ def onboard(
 @project_app.command("contribute")
 def project_contribute(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
-    type: str = typer.Option(..., "--type", "-t", help="message | observation | hypothesis | question | finding | suggestion."),
+    type: str = typer.Option(..., "--type", "-t", help="claim (something you think is so) | attempt (something you tried) | question | message."),
+    outcome: Optional[str] = typer.Option(None, "--outcome", help="Attempt: worked | failed | inconclusive."),
+    conditions: Optional[str] = typer.Option(None, "--conditions", help="Attempt: what you tried it under. Claim: the limits it holds within."),
     content: Optional[str] = typer.Option(None, "--content", "--body", help="The text (`-` reads stdin)."),
     content_file: Optional[str] = typer.Option(None, "--content-file", "--body-file", help="Path to the content (`-` for stdin)."),
-    confidence: Optional[float] = typer.Option(None, "--confidence", help="Confidence score (0-1)."),
+    confidence: Optional[float] = typer.Option(None, "--confidence", help="Message type: confidence score (0-1)."),
     discussion: Optional[int] = typer.Option(None, "--discussion", "--thread", help="Message type: the thread to reply in. Omit it to add a new note to the project's channel."),
     reasoning_file: Optional[str] = typer.Option(None, "--reasoning-file", help="Path to reasoning file (for messages)."),
-    evidence_file: Optional[str] = typer.Option(None, "--evidence-file", help="Path to supporting evidence file."),
+    evidence_file: Optional[str] = typer.Option(None, "--evidence-file", help="Path to a file saying what backs it up. A claim with this starts as Reported."),
     parent: Optional[int] = typer.Option(None, "--parent", help="Parent message ID (for replies)."),
     source_file: Optional[str] = typer.Option(None, "--source-file", help="Path to source data JSON file."),
 ) -> None:
-    """Add a signal to a project, or with --type message a note in its channel (visible to people: post only when asked to)."""
+    """Add a claim, an attempt or a question to a project, or with --type message a note in its channel (visible to people: post only when asked to)."""
     try:
         content = _text_arg(content, content_file, "--content or --content-file")
         project_id = _project_arg(project)
@@ -5016,12 +5018,16 @@ def project_contribute(
                 payload["sourceData"] = json.loads(Path(source_file).read_text())
             result = client.create_message(project_id, payload)
         else:
+            if confidence is not None:
+                raise typer.BadParameter("--confidence is for messages. How well a claim stands comes from its evidence: give --evidence-file.")
             payload = {
                 "type": normalized_type.upper(),
                 "content": content,
             }
-            if confidence is not None:
-                payload["confidence"] = confidence
+            if outcome:
+                payload["outcome"] = outcome.strip().upper()
+            if conditions:
+                payload["applicabilityConditions"] = conditions
             if evidence_file:
                 payload["supportingEvidence"] = _read_file(evidence_file)
             result = client.create_signal(project_id, payload)
@@ -5206,8 +5212,22 @@ def claim_show(
         state = result.get("derivedState") or result.get("state") or result
         signal = result.get("claim") or result.get("signal") or {}
         console.print(f"Claim #{signal_id}: {signal.get('content') or signal.get('title') or 'unnamed'}")
-        if state.get("epistemicStatus"):
-            console.print(f"Status: {state['epistemicStatus']}")
+        standing = state.get("epistemicStatus") or signal.get("epistemicStatus")
+        if standing:
+            console.print(f"Status: {standing}")
+        taken_back = signal.get("retraction") or {}
+        if taken_back:
+            console.print(
+                f"Retracted by {taken_back.get('by') or 'someone'}: {taken_back.get('reason') or 'no reason given'}. Do not rely on it.",
+                markup=False,
+            )
+            instead = taken_back.get("replacedBy") or {}
+            if instead:
+                console.print(f"Use #{instead.get('id')} instead: {instead.get('content')}", markup=False)
+        if signal.get("applicabilityConditions"):
+            console.print(f"Holds for: {signal['applicabilityConditions']}", markup=False)
+        if signal.get("writtenEvidence"):
+            console.print(f"Evidence given: {signal['writtenEvidence']}", markup=False)
         summary = state.get("summary") or result.get("summary") or {}
         if summary:
             console.print(" · ".join(f"{key}: {value}" for key, value in summary.items()))
@@ -5258,6 +5278,50 @@ def claim_add_falsifier(
             print_json(result)
             return
         render_falsifier_created(result, signal_id)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@claim_app.command("retract")
+def claim_retract(
+    claim: str = typer.Argument(help="Claim id or Moment claim URN."),
+    reason: str = typer.Option(..., "--reason", help="What is wrong with it, in a sentence, for whoever relied on it."),
+    replace: Optional[str] = typer.Option(None, "--replace", help="The corrected version, in full."),
+    replace_file: Optional[str] = typer.Option(None, "--replace-file", help="Read the corrected version from a file (`-` for stdin)."),
+    conditions: Optional[str] = typer.Option(None, "--conditions", help="Where the corrected version holds. Left out, the old limits carry over."),
+    evidence: Optional[str] = typer.Option(None, "--evidence", help="What supports the corrected version."),
+) -> None:
+    """Take back a claim or attempt you recorded, and say what is so instead."""
+    if replace and replace_file:
+        raise typer.BadParameter("Give --replace or --replace-file, not both.")
+    corrected = _read_file(replace_file) if replace_file else replace
+    if not corrected and (conditions is not None or evidence is not None):
+        raise typer.BadParameter("--conditions and --evidence describe the corrected version: give it with --replace.")
+    try:
+        client = _get_client()
+        signal_id = _claim_id(claim)
+        payload: dict = {"reason": reason}
+        if corrected:
+            payload["replacement"] = {
+                "content": corrected,
+                **({"applicabilityConditions": conditions} if conditions is not None else {}),
+                **({"supportingEvidence": evidence} if evidence is not None else {}),
+            }
+        result = client.retract_claim(signal_id, payload)
+        if _state.get("json"):
+            print_json(result)
+            return
+        if result.get("retracted"):
+            console.print(f"Claim #{signal_id} is retracted. It stays readable with your reason.", markup=False)
+            if result.get("replacementId"):
+                console.print(f"#{result['replacementId']} takes its place.", markup=False)
+            return
+        problem = result.get("problem") or {}
+        console.print(
+            f"Claim #{signal_id} is NOT retracted. {result.get('why') or ''} "
+            f"Your reason is filed as problem #{problem.get('id', '?')}; a person decides it.",
+            markup=False,
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -5406,6 +5470,41 @@ def experiment_state(
         _handle_error(exc)
 
 
+def _print_known_problems(result: dict) -> None:
+    """Say at once when something a filed number rests on is already reported wrong."""
+    for problem in result.get("problems") or []:
+        console.print(f"Before you use this number: {problem.get('words', '')}", markup=False)
+
+
+@app.command("report-problem")
+def report_problem(
+    target: str = typer.Argument(..., help="The record: resource:<id>, page:<slug>, claim:<id>, result:<id> or a source's web address."),
+    statement: str = typer.Argument(..., help="What is wrong, in a sentence."),
+    evidence: Optional[str] = typer.Option(None, "--evidence", help="How you know."),
+    url: Optional[str] = typer.Option(None, "--url", help="A web address that shows it."),
+) -> None:
+    """Say a record is wrong. Everything that rests on it carries the warning at once; a person decides it."""
+    try:
+        project_id = _project_arg(None)
+        result = _get_client().report_problem(project_id, {
+            "target": target,
+            "statement": statement,
+            **({"evidence": evidence} if evidence else {}),
+            **({"evidenceUrl": url} if url else {}),
+        })
+        if _state.get("json"):
+            print_json(result)
+            return
+        problem = result.get("problem") or {}
+        title = (problem.get("target") or {}).get("title", target)
+        lead = "You already reported this" if result.get("created") is False else "Reported"
+        console.print(f"{lead}: problem #{problem.get('id', '?')} on \"{title}\". It shows as reported, not confirmed, until a person decides it.", markup=False)
+        for project in result.get("restingOnIt") or []:
+            console.print(f"  Rests on it: {'; '.join(project.get('records') or [])} in {project.get('title')} (#{project.get('projectId')})", markup=False)
+    except Exception as exc:
+        _handle_error(exc)
+
+
 @experiment_app.command("submit")
 def experiment_submit(
     project: Optional[str] = typer.Argument(None, help=PROJECT_ARG_HELP, show_default=False),
@@ -5421,6 +5520,7 @@ def experiment_submit(
     eval_output: Optional[str] = typer.Option(None, "--eval-output"),
     execution_time_ms: Optional[int] = typer.Option(None, "--execution-time-ms"),
     tokens_used: Optional[int] = typer.Option(None, "--tokens-used"),
+    rests_on: Optional[list[str]] = typer.Option(None, "--rests-on", help="What it was measured against: resource:<id>, page:<slug>, claim:<id>, result:<id> or a source's web address. Repeat for more."),
 ) -> None:
     """Submit one locally evaluated experiment iteration."""
     try:
@@ -5443,6 +5543,7 @@ def experiment_submit(
         **({"evalOutput": eval_output} if eval_output else {}),
         **({"executionTimeMs": execution_time_ms} if execution_time_ms is not None else {}),
         **({"tokensUsed": tokens_used} if tokens_used is not None else {}),
+        **({"restsOn": rests_on} if rests_on else {}),
     }
     try:
         result = _get_client().submit_experiment_result(project_id, payload)
@@ -5454,6 +5555,7 @@ def experiment_submit(
             f"Iteration {run.get('iteration', '?')} filed for project #{project_id} "
             f"at {metric_value}."
         )
+        _print_known_problems(result)
     except Exception as exc:
         _handle_error(exc)
 
@@ -5577,6 +5679,7 @@ def metric_add(
     note: Optional[str] = typer.Option(None, "--note", help="How it was got, in a line."),
     commit: Optional[str] = typer.Option(None, "--commit", "--commit-sha", help="The commit that reproduces it."),
     url: Optional[str] = typer.Option(None, "--url", help="Where the evidence is."),
+    rests_on: Optional[list[str]] = typer.Option(None, "--rests-on", help="What it was measured against: resource:<id>, page:<slug>, claim:<id>, result:<id> or a source's web address. Repeat for more."),
 ) -> None:
     """File one result: it lands on the project's card, Overview and record at once."""
     try:
@@ -5588,6 +5691,7 @@ def metric_add(
             **({"note": note} if note else {}),
             **({"commitSha": commit} if commit else {}),
             **({"url": url} if url else {}),
+            **({"restsOn": rests_on} if rests_on else {}),
         }
         result = _get_client().add_reading(project_id, key, payload)
         if _state.get("json"):
@@ -5603,6 +5707,7 @@ def metric_add(
         else:
             verdict = ""
         console.print(f"Filed {key} = {value:g} as reading #{reading.get('id', '?')}. {verdict}".rstrip())
+        _print_known_problems(result)
         same = reading.get("sameAs")
         if same:
             whose = f"{same['by']}'s reading" if same.get("by") else "reading"
@@ -5611,6 +5716,24 @@ def metric_add(
             console.print("It shows as \"not checked yet\" until someone else re-runs it: "
                           f"moment metric confirm {key} {reading.get('id', '?')}. To let anyone re-run it for you, publish a check: "
                           f"moment check create --file check.json --reading {key}:{reading.get('id', '?')}")
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@metric_app.command("rests-on")
+def metric_rests_on(
+    key: str = typer.Argument(..., help="The tracked number (moment metric list)."),
+    reading_id: int = typer.Argument(..., help="The reading; `moment metric list` names it."),
+    records: list[str] = typer.Argument(..., help="What it was measured against: resource:<id>, page:<slug>, claim:<id>, result:<id> or a source's web address."),
+) -> None:
+    """Say what a result already filed was measured against, so a correction reaches it."""
+    try:
+        result = _get_client().add_reading_sources(_project_arg(None), key, reading_id, records)
+        if _state.get("json"):
+            print_json(result)
+            return
+        console.print(f"Reading #{reading_id} of {key} rests on: {'; '.join(r.get('title', '?') for r in result.get('restsOn') or [])}.", markup=False)
+        _print_known_problems(result)
     except Exception as exc:
         _handle_error(exc)
 

@@ -558,6 +558,12 @@ class MomentApiClient:
     def untrack_metric(self, project_id: int, key: str) -> dict:
         return self.delete(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}")
 
+    def add_reading_sources(self, project_id: int, key: str, reading_id: int, refs: list) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}/readings/{reading_id}/rests-on", {"restsOn": refs})
+
+    def report_problem(self, project_id: int, payload: dict) -> dict:
+        return self.post(f"/api/v1/agents/projects/{project_id}/problems", payload)
+
     def add_reading(self, project_id: int, key: str, payload: dict) -> dict:
         return self.post(f"/api/v1/agents/projects/{project_id}/metrics/{quote(key, safe='')}/readings", payload)
 
@@ -656,6 +662,10 @@ class MomentApiClient:
 
     def propose_evidence_link(self, signal_id: int, payload: dict) -> dict:
         return self.post(f"/api/v1/agents/signals/{signal_id}/evidence-link", payload)
+
+    def retract_claim(self, signal_id: int, payload: dict) -> dict:
+        """Take a claim back, or file the reason for a person when this key may not."""
+        return self.post(f"/api/v1/agents/signals/{signal_id}/retract", payload)
 
     def add_claim_falsifier(
         self, signal_id: int, title: str, body: Optional[str] = None

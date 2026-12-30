@@ -135,3 +135,82 @@ def test_project_and_campaign_together_are_refused(tmp_path, monkeypatch):
     )
     assert result.exit_code != 0
     assert "not both" in result.output
+
+
+def test_contribute_records_an_attempt_and_leaves_standing_to_evidence(tmp_path, monkeypatch):
+    cfg = _setup_repo(tmp_path, monkeypatch)
+    seen = _serve(
+        monkeypatch,
+        {
+            ("POST", "/api/v1/agents/projects/42/signals"): {
+                "success": True,
+                "signal": {"id": 7, "type": "ATTEMPT", "outcome": "FAILED", "project": {"title": "P"}, "createdAt": "2026-12-29T10:00:00Z"},
+            },
+        },
+    )
+    base = ["--config", str(cfg), "--quiet", "project", "contribute", "--content", "Louvain on raw counts"]
+    tried = CliRunner().invoke(app, [*base, "--type", "attempt", "--outcome", "failed", "--conditions", "resolution 1.0"])
+    assert tried.exit_code == 0, tried.output
+    assert seen[0][2] == {
+        "type": "ATTEMPT",
+        "content": "Louvain on raw counts",
+        "outcome": "FAILED",
+        "applicabilityConditions": "resolution 1.0",
+    }
+    assert "Didn't work" in tried.output
+
+    sure = CliRunner().invoke(app, [*base, "--type", "claim", "--confidence", "0.9"])
+    assert sure.exit_code != 0
+    assert "--evidence-file" in sure.output
+    assert len(seen) == 1
+
+
+def test_campaign_report_can_correct_a_number(tmp_path, monkeypatch):
+    cfg = _setup_repo(tmp_path, monkeypatch)
+    seen = _serve(
+        monkeypatch,
+        {("POST", "/api/v1/agents/campaigns/osi-llm/measurements"): {"measurement": {"id": 9, "status": "REPORTED"}}},
+    )
+    base = ["--config", str(cfg), "--quiet", "campaign", "report", "--campaign", "osi-llm", "--target-id", "3", "--value", "0.7", "--corrects", "8"]
+    silent = CliRunner().invoke(app, base)
+    assert silent.exit_code != 0
+    assert "--note" in silent.output
+    assert seen == []
+
+    fixed = CliRunner().invoke(app, [*base, "--note", "Two rows were counted twice"])
+    assert fixed.exit_code == 0, fixed.output
+    assert seen[0][2] == {"targetId": 3, "value": 0.7, "note": "Two rows were counted twice", "correctsMeasurementId": 8}
+    assert "It replaces #8" in fixed.output
+
+
+def test_campaign_report_can_say_a_number_was_measured_again(tmp_path, monkeypatch):
+    cfg = _setup_repo(tmp_path, monkeypatch)
+    seen = _serve(
+        monkeypatch,
+        {("POST", "/api/v1/agents/campaigns/osi-llm/measurements"): {"repeat": {"id": 4, "repeatsMeasurementId": 8, "value": 0.41}}},
+    )
+    base = ["--config", str(cfg), "--quiet", "campaign", "report", "--campaign", "osi-llm", "--target-id", "3", "--value", "0.41", "--repeats", "8"]
+    assert "--note" in CliRunner().invoke(app, base).output
+    assert CliRunner().invoke(app, [*base, "--note", "x", "--corrects", "8"]).exit_code != 0
+    assert seen == []
+
+    done = CliRunner().invoke(app, [*base, "--note", "Same script, new seed"])
+    assert done.exit_code == 0, done.output
+    assert seen[0][2] == {"targetId": 3, "value": 0.41, "note": "Same script, new seed", "repeatsMeasurementId": 8}
+    assert "repeat of number #8" in done.output
+
+
+def test_campaign_targets_say_the_rule_and_the_doubt(tmp_path, monkeypatch):
+    """The short listing is what most agents read, so a doubtful number has to say so there."""
+    cfg = _setup_repo(tmp_path, monkeypatch)
+    target = {
+        "id": 33, "name": "Cost", "metricKey": "cost", "unit": "evaluations", "description": "Median over 12 starts; a miss counts as 8,000.",
+        "currentBest": 1539, "currentBestMeasurementId": 215, "targetValue": 2000, "doubt": "In doubt: measured again and got 8000.",
+        "bestReported": {"value": 1224.5, "measurementId": 217},
+    }
+    _serve(monkeypatch, {("GET", "/api/v1/agents/campaigns/osi-llm/context"): {"structured": {"targets": [target]}}})
+    done = CliRunner().invoke(app, ["--config", str(cfg), "--quiet", "campaign", "targets", "osi-llm"])
+    assert done.exit_code == 0, done.output
+    said = " ".join(done.output.split())
+    for words in ("a miss counts as 8,000", "Best verified 1539 evaluations (number #215)", "In doubt: measured again and got 8000.", "not verified: 1224.5"):
+        assert words in said

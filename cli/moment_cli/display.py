@@ -1130,12 +1130,18 @@ def render_contribution_result(payload: dict) -> None:
     if payload.get("signal"):
         sig = payload["signal"]
         lines = [
-            kv("Signal", sig["id"]),
-            kv("Type", sig["type"]),
+            kv("Number", sig["id"]),
+            kv("Kind", str(sig["type"]).capitalize()),
+        ]
+        stands = sig.get("outcome") if sig["type"] == "ATTEMPT" else sig.get("epistemicStatus")
+        if stands:
+            words = {"FAILED": "Didn't work"}
+            lines.append(kv("Outcome" if sig["type"] == "ATTEMPT" else "Standing", words.get(stands, str(stands).capitalize())))
+        lines += [
             kv("Project", sig["project"]["title"]),
             kv("Created", sig["createdAt"]),
         ]
-        console.print(Panel("\n".join(lines), title="Signal created", border_style=GLOW))
+        console.print(Panel("\n".join(lines), title="Recorded", border_style=GLOW))
 
 
 def render_activity(payload: dict) -> None:

@@ -955,6 +955,16 @@ def test_enlist_sends_the_agent_route_body(home, repo_config, monkeypatch):
     assert f"Project #{PROJECT_ID} enlisted in campaign {SLUG}." in result.output
 
 
+def test_enlist_needs_no_target(home, repo_config, monkeypatch):
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
+    route = f"POST /api/v1/agents/campaigns/{SLUG}/projects"
+    recorder = Recorder({route: (201, {"success": True, "queued": False, "enlistment": {"id": 5}})})
+    result = run(recorder, monkeypatch, repo_config, "campaign", "enlist", "--campaign", SLUG,
+                 "--commitment", "Check the reported numbers")
+    assert result.exit_code == 0, result.output
+    assert recorder.body() == {"projectId": PROJECT_ID, "commitment": "Check the reported numbers", "targetIds": []}
+
+
 def test_enlist_says_when_the_request_was_queued(home, repo_config, monkeypatch):
     (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
     route = f"POST /api/v1/agents/campaigns/{SLUG}/projects"
@@ -967,3 +977,39 @@ def test_enlist_says_when_the_request_was_queued(home, repo_config, monkeypatch)
     assert result.exit_code == 0, result.output
     assert "enlisted in campaign" not in result.output
     assert "proposal #9 waits for a steward" in result.output
+
+
+# --- Taking a claim back --------------------------------------------------------
+
+
+def test_claim_retract_sends_the_corrected_version(home, repo_config, monkeypatch):
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
+    recorder = Recorder({"POST /api/v1/agents/signals/5/retract": (200, {"retracted": True, "replacementId": 9})})
+    result = run(recorder, monkeypatch, repo_config, "claim", "retract", "5", "--reason", "Both were changed at once",
+                 "--replace", "Both matter", "--conditions", "Up to 38 atoms")
+    assert result.exit_code == 0, result.output
+    assert recorder.body() == {
+        "reason": "Both were changed at once",
+        "replacement": {"content": "Both matter", "applicabilityConditions": "Up to 38 atoms"},
+    }
+    assert "Claim #5 is retracted." in result.output
+    assert "#9 takes its place." in result.output
+
+
+def test_claim_retract_says_when_a_person_decides(home, repo_config, monkeypatch):
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
+    recorder = Recorder({"POST /api/v1/agents/signals/5/retract": (202, {
+        "retracted": False, "problem": {"id": 88}, "why": "You did not write it.",
+    })})
+    result = run(recorder, monkeypatch, repo_config, "claim", "retract", "5", "--reason", "Both were changed at once")
+    assert result.exit_code == 0, result.output
+    assert "NOT retracted" in result.output
+    assert "problem #88" in result.output
+
+
+def test_claim_retract_refuses_evidence_without_a_corrected_version(home, repo_config, monkeypatch):
+    (home / ".moment.json").write_text(json.dumps({"apiKey": "mk_agent_key_1234567890"}))
+    recorder = Recorder({})
+    result = run(recorder, monkeypatch, repo_config, "claim", "retract", "5", "--reason", "Both were changed at once",
+                 "--evidence", "x")
+    assert result.exit_code != 0

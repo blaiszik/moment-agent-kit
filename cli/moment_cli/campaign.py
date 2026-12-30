@@ -770,8 +770,16 @@ def campaign_report(
     project: Optional[str] = typer.Option(None, "--project", help="Producing project (id or alias)."),
     note: Optional[str] = typer.Option(None, "--note", help="Measurement note."),
     evidence_url: Optional[str] = typer.Option(None, "--evidence-url", help="Evidence URL."),
+    corrects: Optional[int] = typer.Option(None, "--corrects", min=1, help="The wrong number this one replaces (its id). Needs --note saying what was wrong. A different method is a new number, not a correction."),
+    repeats: Optional[int] = typer.Option(None, "--repeats", min=1, help="The number you measured again (its id). Needs --note saying how."),
 ) -> None:
-    """Report evidence against a campaign target."""
+    """Report a number against a campaign target, correct one, or say you measured one again."""
+    if corrects is not None and repeats is not None:
+        raise typer.BadParameter("Use --corrects to replace a number or --repeats to report measuring it again, not both.", param_hint="--repeats")
+    if repeats is not None and not (note or "").strip():
+        raise typer.BadParameter("Say how you repeated it: add --note.", param_hint="--repeats")
+    if corrects is not None and not (note or "").strip():
+        raise typer.BadParameter("Say what was wrong with the number it replaces: add --note.", param_hint="--corrects")
     cfg, client = _agent_scope()
     slug = _resolve_campaign(cfg, campaign)
     project_id = _cli()._project_arg(project) if project else None
@@ -781,6 +789,8 @@ def campaign_report(
         **({"projectId": project_id} if project_id is not None else {}),
         **({"note": note} if note else {}),
         **({"evidenceUrl": evidence_url} if evidence_url else {}),
+        **({"correctsMeasurementId": corrects} if corrects is not None else {}),
+        **({"repeatsMeasurementId": repeats} if repeats is not None else {}),
     }
     try:
         result = client.report_campaign_progress(slug, payload)
@@ -789,20 +799,48 @@ def campaign_report(
     if _state().get("json"):
         print_json(result)
         return
+    if repeats is not None:
+        console.print(f"{value} filed as a repeat of number #{repeats}. It shows beside that number and does not move the target.")
+        return
     measurement = result.get("measurement") or result
     console.print(
         f"Measurement {value} filed against target #{target_id} of campaign "
         f"{slug} as {measurement.get('status', 'REPORTED')}."
     )
+    if corrects is not None:
+        console.print(f"It replaces #{corrects}, which still counts until a steward verifies this one.")
+
+
+def _print_target(target: dict) -> None:
+    unit = target.get("unit") or ""
+    say = lambda text: console.print(text, markup=False, highlight=False)
+    say(f"#{target.get('id', '?')}  {target.get('name') or 'Untitled target'} · {target.get('metricKey') or ''}")
+    if target.get("description"):
+        say(f"    How it is measured: {target['description']}")
+    best = target.get("currentBest")
+    if best is None:
+        say(f"    No verified number. Goal {target.get('targetValue')} {unit}")
+    else:
+        say(f"    Best verified {best} {unit} (number #{target.get('currentBestMeasurementId')}). Goal {target.get('targetValue')} {unit}")
+    if target.get("doubt"):
+        say(f"    {target['doubt']}")
+    if target.get("currentBestProblem"):
+        say(f"    {target['currentBestProblem']}")
+    reported = target.get("bestReported")
+    if reported:
+        say(f"    Best reported, not verified: {reported.get('value')} {unit} (number #{reported.get('measurementId')})")
+        if reported.get("problem"):
+            say(f"    {reported['problem']}")
 
 
 @campaign_app.command("targets")
 def campaign_targets(
-    campaign: Optional[str] = typer.Option(None, "--campaign", help="Campaign slug (overrides the selection)."),
+    slug_arg: Optional[str] = typer.Argument(None, metavar="[CAMPAIGN]", help="Campaign slug (overrides the selection)."),
+    campaign: Optional[str] = typer.Option(None, "--campaign", help="The same, as an option."),
 ) -> None:
-    """List the targets in a campaign."""
+    """Each target: how it is measured, the best number, and whether that number is in doubt."""
     cfg, client = _agent_scope()
-    slug = _resolve_campaign(cfg, campaign)
+    slug = _resolve_campaign(cfg, slug_arg or campaign)
     try:
         result = client.get_campaign_context(slug)
     except ApiError as exc:
@@ -816,16 +854,13 @@ def campaign_targets(
         console.print(f"No targets in campaign {slug}.")
         return
     for target in targets:
-        console.print(
-            f"#{target.get('id', '?')}  {target.get('name') or target.get('title') or 'Untitled target'}"
-            f" · {target.get('metricKey') or target.get('metricName') or ''}"
-        )
+        _print_target(target)
 
 
 @campaign_app.command("enlist")
 def campaign_enlist(
-    commitment: str = typer.Option(..., "--commitment", help="What this project will advance."),
-    target_ids: list[int] = typer.Option(None, "--target", help="Campaign target ID; repeatable."),
+    commitment: str = typer.Option(..., "--commitment", help="What this project will do for the campaign."),
+    target_ids: list[int] = typer.Option(None, "--target", help="A target it means to move, if any; repeatable."),
     campaign: Optional[str] = typer.Option(None, "--campaign", help="Campaign slug (overrides the selection)."),
     project: Optional[str] = typer.Option(None, "--project", help="Project id or alias; defaults to the bound project."),
 ) -> None:
@@ -833,13 +868,11 @@ def campaign_enlist(
     cfg, client = _agent_scope()
     slug = _resolve_campaign(cfg, campaign)
     selected_project = _cli()._project_arg(project) if project else _project_id(cfg)
-    if not target_ids:
-        raise _usage("Provide at least one --target.")
     # The agent route's body: { projectId, commitment, targetIds }.
     payload = {
         "projectId": selected_project,
         "commitment": commitment,
-        "targetIds": list(target_ids),
+        "targetIds": list(target_ids or []),
     }
     try:
         result = client.enlist_campaign_project(slug, payload)

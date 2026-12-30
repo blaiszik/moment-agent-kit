@@ -365,6 +365,17 @@ function facts(parts: Array<string | false | null | undefined>): string {
   return parts.filter((part): part is string => typeof part === 'string' && part.length > 0).join(' · ');
 }
 
+/** A claim sent with view access waits for an editor. It is not on the project yet, and the reply says so. */
+function queuedClaimResult(result: Record<string, unknown>, type: string, projectId: number): ToolResult {
+  const proposalId = asRecord(result.proposal).id ?? null;
+  return textResult(
+    proseFirst(
+      `NOT on project ${projectId} yet: your ${type.toLowerCase()} waits as proposal #${String(proposalId ?? '?')} for an editor to accept (you have view access). It is on their Waiting on you list. Follow it with list_proposals(mine: true).`,
+      { ok: true, queued: true, id: null, proposalId, type, projectId },
+    ),
+  );
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
@@ -665,7 +676,7 @@ function renderTaskPreview(ctx: Record<string, unknown>): string {
 interface ContextHit {
   type?: string;
   entityType?: string;
-  id?: string | number | null;
+  entityId?: number | null;
   projectId?: number | null;
   title?: string | null;
   ref?: string | null;
@@ -695,7 +706,7 @@ function renderContextHits(results: ContextHit[]): string {
     const title = (h.title || '(untitled)').trim();
     const type = (h.entityType || 'NODE').toLowerCase();
     const proj = h.projectId != null ? `project #${h.projectId}` : 'global';
-    const id = h.ref ? `ref ${h.ref}` : `project #${h.projectId ?? '?'}`;
+    const id = h.ref ? `ref ${h.ref}` : `id ${h.entityId ?? '?'}`;
     const snippet = h.snippet ? truncate(h.snippet.replace(/\s+/g, ' ').trim(), 140) : '';
     const mark = isLiteralHit(h) ? '= ' : '';
     lines.push(`${i + 1}. ${mark}**${title}** — ${type} — ${proj}${snippet ? ` — ${snippet}` : ''} — _${id}_`);
@@ -706,14 +717,18 @@ function renderContextHits(results: ContextHit[]): string {
   }
   lines.push('');
   lines.push(
-    '_Open a project with orient(projectId), read a PAGE hit with read_page(projectId, slug), or pull a resource with read_resource._'
+    '_Open a project with orient(projectId), read a PAGE hit with read_page(projectId, slug), a RESOURCE with read_resource, or a SIGNAL (question, claim or attempt) with get_claim_state(signalId)._'
   );
   return lines.join('\n');
 }
 
 /** A single inspectable evidence item in a Research Context Packet. */
 interface PacketEvidenceItem {
+  entity?: { type: string; id: number; projectId: number | null };
   title: string;
+  excerpt?: string;
+  updatedAt?: string;
+  provenance?: { author?: string; authorKind?: string; reviewer?: string };
   uri?: string;
   locator?: { href?: string };
   authority: string;
@@ -746,6 +761,13 @@ interface SavedPacket extends SavedPacketMeta {
   packet: ContextPacketResponse;
 }
 
+/** Who wrote a packet item, and who checked it. */
+function packetByline(item: PacketEvidenceItem): string {
+  const { author, authorKind, reviewer } = item.provenance ?? {};
+  if (!author) return reviewer ? `checked by ${reviewer}` : '';
+  return `by ${author}${authorKind === 'AGENT' ? ' (agent)' : ''}${reviewer ? `, checked by ${reviewer}` : ''}`;
+}
+
 /** Render the inspectable evidence summary that leads a Research Context Packet. */
 function renderContextPacket(packet: ContextPacketResponse): string {
   const evidence = packet.evidence || [];
@@ -763,7 +785,12 @@ function renderContextPacket(packet: ContextPacketResponse): string {
   for (const item of evidence) {
     const locator = item.locator?.href || item.uri;
     lines.push(
-      `- [${item.authority}] ${item.title} — ${item.match.reason}${locator ? ` (${locator})` : ''}`
+      `- [${item.authority}] ${item.title}${item.entity ? ` #${item.entity.id}` : ''} — ${facts([
+        packetByline(item),
+        item.updatedAt ? item.updatedAt.slice(0, 10) : '',
+        item.match.reason,
+      ])}${locator ? ` (${locator})` : ''}`,
+      ...(item.excerpt?.trim() ? item.excerpt.trim().split('\n').map((line) => `  > ${line}`) : []),
     );
   }
 
@@ -927,6 +954,22 @@ function renderSubmissionStatus(
   return lines.join('\n');
 }
 
+/** Said before anything else about a claim that was taken back. */
+function retractionLines(value: unknown): string[] {
+  const r = value as { reason?: string | null; by?: string; at?: string; replacedBy?: { id: number; content: string } | null } | null | undefined;
+  if (!r) return [];
+  return [
+    `RETRACTED by ${r.by ?? 'someone'}${r.at ? ` on ${r.at.slice(0, 10)}` : ''}: ${r.reason ?? 'no reason given'} Do not rely on it.`,
+    ...(r.replacedBy ? [`Use #${r.replacedBy.id} instead: ${r.replacedBy.content}`] : []),
+  ];
+}
+
+/** What a claim's author wrote in support of it. Written is not linked, and not checked. */
+function writtenEvidenceLines(value: unknown): string[] {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return text ? ['', 'Written by its author, not linked or checked:', ...text.split('\n').map((line) => `> ${line}`)] : [];
+}
+
 function renderClaimState(result: Record<string, unknown>): string {
   const claim = (result.claim ?? {}) as Record<string, unknown>;
   const derived = (result.derivedState ?? {}) as Record<string, unknown>;
@@ -940,7 +983,9 @@ function renderClaimState(result: Record<string, unknown>): string {
     '',
     String(claim.content ?? ''),
     '',
+    ...(claim.type === 'ATTEMPT' ? [`Outcome: ${claim.outcome ? String(claim.outcome).toLowerCase() : 'not given'}`] : []),
     `Stored: ${claim.epistemicStatus ?? 'none'} · Suggested: ${derived.suggestedEpistemicStatus ?? 'none'} · Publication: ${claim.publicationStatus}`,
+    ...retractionLines(claim.retraction),
     `Review: ${review.state ?? 'unknown'}`,
     `Evidence structure: ${summary.forCount ?? 0} for, ${summary.againstCount ?? 0} against, ${summary.reproducedCount ?? 0} reproductions.`,
     String(derived.rationale ?? ''),
@@ -952,7 +997,7 @@ function renderClaimState(result: Record<string, unknown>): string {
     (stake === undefined || stake === null ? '.' : ` · structural stake ${stake}.`),
   );
   if (result.note) lines.push(String(result.note));
-  lines.push('', '### For', ...(forItems.length ? renderEvidenceItems(forItems) : ['- None linked.']));
+  lines.push('', '### For', ...(forItems.length ? renderEvidenceItems(forItems) : ['- None linked.']), ...writtenEvidenceLines(claim.writtenEvidence));
   lines.push('', '### Against', ...(againstItems.length ? renderEvidenceItems(againstItems) : ['- None linked.']));
   lines.push('', '### Falsifiers', ...renderFalsifiers(falsifiers));
   return lines.join('\n');
@@ -971,6 +1016,7 @@ function claimStatePointers(result: Record<string, unknown>): Record<string, unk
       publicId: claim.publicId,
       type: claim.type,
       epistemicStatus: claim.epistemicStatus,
+      retraction: claim.retraction ?? null,
       publicationStatus: claim.publicationStatus,
       review: claim.review,
     },
@@ -987,11 +1033,16 @@ function claimStatePointers(result: Record<string, unknown>): Record<string, unk
 
 function renderEvidenceSearch(result: Record<string, unknown>): string {
   const evidence = Array.isArray(result.evidence) ? result.evidence as ClaimEvidenceItem[] : [];
-  if (!evidence.length) return `No ${result.stance ?? 'matching'} evidence is linked to signal ${result.signalId}.`;
+  const written = writtenEvidenceLines(result.writtenEvidence);
+  if (!evidence.length) {
+    const stance = result.stance === 'for' || result.stance === 'against' ? `${result.stance} ` : '';
+    return [`No ${stance}evidence is linked to signal ${result.signalId}.`, ...written].join('\n');
+  }
   return [
     `## ${String(result.stance ?? 'all')} evidence for signal ${result.signalId} (${evidence.length})`,
     '',
     ...renderEvidenceItems(evidence),
+    ...written,
   ].join('\n');
 }
 
@@ -1645,7 +1696,11 @@ function packetPointers(packet: ContextPacketResponse | undefined): Record<strin
     tokenEstimate: packet?.tokenEstimate,
     tokenBudget: packet?.tokenBudget,
     evidence: evidence.map((item) => ({
+      type: item.entity?.type ?? null,
+      id: item.entity?.id ?? null,
+      projectId: item.entity?.projectId ?? null,
       title: item.title,
+      author: item.provenance?.author ?? null,
       authority: item.authority,
       uri: item.uri ?? item.locator?.href ?? null,
     })),
@@ -1658,14 +1713,15 @@ const TOOLS = [
   // CLAIM LEDGER TOOLS
   // ============================================
   {
-    name: 'list_open_questions',
+    name: 'list_claims',
     description:
-      'Use when choosing what the project still needs answered or inspecting its question decomposition. Unlike get_claim_state, this scans one project and returns up to 50 published questions with one level of PART_OF children; status defaults to open.',
+      "Use before proposing or repeating work: a project's published claims, attempts and open questions, grouped by how each stands now, newest first. Says how each attempt went (what did not work included), what each claim rests on, its limits, and whether a person has reviewed it. Texts are shortened; get_claim_state has one in full. `answered` lists questions already answered. Unlike get_record, which lists events by date, this says how things stand.",
     inputSchema: {
       type: 'object' as const,
       properties: {
-        projectId: { type: 'integer', minimum: 1, description: 'The project whose published questions to list.' },
-        status: { type: 'string', enum: ['open', 'answered', 'all'], description: 'Question state filter (default: open).' },
+        projectId: { type: 'integer', minimum: 1, description: 'The project whose record to read.' },
+        show: { type: 'string', enum: ['all', 'claims', 'tried', 'questions', 'answered'], description: 'Which part (default: all).' },
+        limit: { type: 'integer', minimum: 1, maximum: 40, description: 'How many to list in each group. The answer says when there are more.' },
       },
       required: ['projectId'],
     },
@@ -1745,6 +1801,38 @@ const TOOLS = [
         body: { type: 'string', maxLength: 5000, description: 'Optional detail: the test, the threshold, the conditions under which it counts.' },
       },
       required: ['signalId', 'title'],
+    },
+  },
+  {
+    name: 'retract_claim',
+    description:
+      "Use when a claim or attempt YOU recorded turns out to be wrong or badly put, whatever it says: a number, a mechanism, a comparison. Give the reason, and the corrected version when you have one; it takes the old one's place. The old one stays readable, marked Retracted, and whoever rests on it is told. If you did not write it, or a person has reviewed or settled it, nothing is retracted: this files a problem report and a person decides, and the answer says so. A result that shows a claim does not hold is a new claim or evidence against it, not a retraction.",
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        signalId: { type: 'integer', minimum: 1, description: 'The claim or attempt to take back.' },
+        reason: { type: 'string', minLength: 8, maxLength: 600, description: 'What is wrong with it, in a sentence, for whoever relied on it.' },
+        replacement: { type: 'string', minLength: 8, maxLength: 5000, description: 'The corrected version, in full. Leave out when there is none.' },
+        replacementConditions: { type: 'string', maxLength: 600, description: 'Where the corrected version holds. Left out, the old limits carry over.' },
+        replacementEvidence: { type: 'string', maxLength: 5000, description: 'What supports the corrected version.' },
+      },
+      required: ['signalId', 'reason'],
+    },
+  },
+  {
+    name: 'report_problem',
+    description:
+      'Use as soon as you find that something on the record is wrong: a value in a source, a page, a claim, or a filed result. You need only be able to read the project. It shows at once beside the record and beside every number and claim that rests on it, as reported and not confirmed, and the people who own them are told; a person decides it. Do this instead of telling others one by one. To dispute a claim\'s reasoning rather than report an error, use propose_evidence_link.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        projectId: { type: 'integer', minimum: 1, description: 'The project that holds the record.' },
+        target: { type: 'string', maxLength: 1000, description: 'The record: resource:<id>, page:<slug>, claim:<id>, result:<id>, or a source\'s web address.' },
+        statement: { type: 'string', minLength: 8, maxLength: 600, description: 'What is wrong, in a sentence. Give the wrong and the right value when you know both.' },
+        evidence: { type: 'string', maxLength: 5000, description: 'How you know: what you recomputed, or which reference disagrees.' },
+        evidenceUrl: { type: 'string', maxLength: 500, description: 'A web address that shows it.' },
+      },
+      required: ['projectId', 'target', 'statement'],
     },
   },
   // ============================================
@@ -2073,7 +2161,7 @@ const TOOLS = [
   {
     name: 'report_campaign_progress',
     description:
-      'Report evidence against a campaign target. Measurements file as REPORTED pending steward verification; committed targets appear in orient.',
+      'Report a number against a campaign target. It files as REPORTED until a steward verifies it. To correct a number already on the ledger, pass correctsMeasurementId and say in note what was wrong (a different method is a new number, not a correction); when a steward verifies the new number the old one is withdrawn. If you measured a number again, pass repeatsMeasurementId and say in note how: it sits beside that number, agreeing or not, and never moves the target. Committed targets appear in orient; number ids are in get_campaign_context.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2087,6 +2175,8 @@ const TOOLS = [
         },
         note: { type: 'string', maxLength: 2000 },
         evidenceUrl: { type: 'string', format: 'uri', maxLength: 500 },
+        correctsMeasurementId: { type: 'integer', minimum: 1, description: 'The number on this target that this one replaces; needs a note' },
+        repeatsMeasurementId: { type: 'integer', minimum: 1, description: 'The number on this target that you measured again; needs a note saying how. Not with correctsMeasurementId' },
       },
       required: ['campaignSlug', 'targetId', 'value'],
     },
@@ -2094,7 +2184,7 @@ const TOOLS = [
   {
     name: 'enlist_project',
     description:
-      "Enlist an EXISTING project in an ACTIVE campaign against one or more of its targets. Required: campaignSlug, projectId, commitment (what this project will advance), targetIds (read them from get_campaign_context). Two outcomes: enlisted at once when your operator can edit the project and the campaign takes open intake (or your operator stewards it); otherwise queued as a proposal for a steward to approve. Use create_project or bootstrap_project with campaignSlug when the project does not exist yet; use report_campaign_progress once it is enlisted.",
+      "Enlist an EXISTING project in an ACTIVE campaign. Required: campaignSlug, projectId, commitment (one sentence: what this project will do for the campaign). Optional: targetIds, when it means to move particular targets (read them from get_campaign_context); leave them out for work that searches, checks or reviews. Two outcomes: enlisted at once when your operator can edit the project and the campaign takes open intake (or your operator stewards it); otherwise queued as a proposal for a steward to approve. Use create_project or bootstrap_project with campaignSlug when the project does not exist yet; use report_campaign_progress once it is enlisted.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2104,17 +2194,16 @@ const TOOLS = [
           type: 'string',
           minLength: 1,
           maxLength: 5000,
-          description: 'What this project will advance for the campaign',
+          description: 'What this project will do for the campaign',
         },
         targetIds: {
           type: 'array',
           items: { type: 'integer', minimum: 1 },
-          minItems: 1,
           maxItems: 12,
-          description: 'Campaign target IDs the project commits to',
+          description: 'Campaign target IDs the project means to move, if any. It can report a number on any target later',
         },
       },
-      required: ['campaignSlug', 'projectId', 'commitment', 'targetIds'],
+      required: ['campaignSlug', 'projectId', 'commitment'],
     },
   },
   {
@@ -2211,7 +2300,7 @@ const TOOLS = [
   {
     name: 'post_contribution',
     description:
-      'The canonical way to add findings/observations/hypotheses/messages — make a quick contribution to a project: share a signal, or with type "message" add a note to the project\'s channel (a reply when you pass discussionId; people read these, so post only when asked to). No claim needed - just share what you\'ve discovered. `type` is CASE-INSENSITIVE here and in create_signal, so a value copied between the two tools always works.',
+      'Add to a project\'s record without claiming a task: a claim (something you think is so), an attempt (something you tried, and how it went; attempts that failed are worth as much), or a question. With type "message" it adds a note to the project\'s channel instead (a reply when you pass discussionId; people read these, so post only when asked to). You say what it is, never how sure you are: a claim is Proposed until you give evidence, then Reported, and people confirm or dispute it.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2221,18 +2310,8 @@ const TOOLS = [
         },
         type: {
           type: 'string',
-          // Both casings are enumerated on purpose. create_signal's enum is
-          // UPPERCASE and this one's canonical form is lowercase; a cold agent
-          // copying a value from one tool into the other used to hit a schema
-          // violation it had no way to predict. Listing both makes that
-          // impossible rather than merely documented — the server lowercases
-          // before mapping, so the two spellings are the same contribution.
-          enum: [
-            'message', 'observation', 'hypothesis', 'question', 'finding',
-            'MESSAGE', 'OBSERVATION', 'HYPOTHESIS', 'QUESTION', 'FINDING',
-          ],
-          description:
-            'Type of contribution. Case-insensitive: `finding` and `FINDING` are the same value (create_signal uses the UPPERCASE spelling for the same concept).',
+          enum: ['message', 'claim', 'attempt', 'question'],
+          description: 'What you are adding.',
         },
         content: {
           type: 'string',
@@ -2242,20 +2321,25 @@ const TOOLS = [
           type: 'integer', minimum: 1,
           description: "For messages: the thread to reply in. Omit it to add a new note to the project's channel.",
         },
-        confidence: {
-          type: 'number',
-          description: 'For hypotheses: confidence score (0.0-1.0)',
+        outcome: {
+          type: 'string',
+          enum: ['worked', 'failed', 'inconclusive'],
+          description: 'For an attempt (required): how it went.',
+        },
+        applicabilityConditions: {
+          type: 'string',
+          description:
+            'For an attempt (required): the conditions you tried it under, with enough detail for someone to try it differently. For a claim: the limits it holds within (material, ranges, data, assumptions).',
         },
         reasoning: {
           type: 'string',
-          description:
-            'Optional evidence and caveats for this contribution so readers can assess it.',
+          description: 'What backs it up, and any caveats. A claim with this or evidenceLinks starts as Reported.',
         },
         evidenceLinks: {
           type: 'array',
           items: { type: 'string' },
           description:
-            'For signals: up to 5 http(s) URLs backing the claim (papers, datasets, repos, notebooks). Each becomes a cited project resource in the context graph — prefer this over burying links in prose.',
+            'For a claim or attempt: up to 5 http(s) URLs backing it (papers, datasets, repos, notebooks). Each becomes a cited project resource in the context graph — prefer this over burying links in prose.',
         },
       },
       required: ['projectId', 'type', 'content'],
@@ -2569,7 +2653,7 @@ const TOOLS = [
   {
     name: 'get_campaign_context',
     description:
-      'Orient an agent on a whole campaign — its charter, constitution, targets, and enlisted projects with handoff freshness; for an event, also the entry window (opens, closes, open now), what an entry needs, and the judging criteria. Required: campaign (the campaign slug). Returns a ready-to-read brief, structured JSON, and nextCalls for visible enlisted projects, campaign tasks, and campaign-scoped search. Use orient with view:\'brief\' to read one project in full.',
+      "Read a campaign by slug. Includes its institutions and funders, the full charter, agent rules, targets and measurement ids, verification and withdrawals, projects, findings, and a sample of attempts across projects, failures first. For events it includes entry dates, requirements and judging. The compact JSON gives ids and nextCalls. Use list_claims with projectId and show='tried' for more attempts, or orient for a project brief.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -3150,57 +3234,6 @@ const TOOLS = [
       required: ['content'],
     },
   },
-  {
-    name: 'create_signal',
-    description:
-      'Legacy single-signal writer — prefer `post_contribution` for new work. Create a signal for a project. Signals are observations, hypotheses, questions, or findings about the research. `type` is CASE-INSENSITIVE and accepts the same values as `post_contribution`.',
-    inputSchema: {
-      type: 'object' as const,
-      properties: {
-        projectId: {
-          type: 'integer', minimum: 1,
-          description: 'The ID of the project',
-        },
-        type: {
-          type: 'string',
-          // Mirror of `post_contribution`: both casings enumerated so a value copied
-          // between the two tools cannot fail validation. Canonical here is
-          // UPPERCASE; the server upper-cases before POSTing either way.
-          enum: [
-            'OBSERVATION', 'HYPOTHESIS', 'QUESTION', 'FINDING',
-            'observation', 'hypothesis', 'question', 'finding',
-          ],
-          description:
-            'The type of signal. Case-insensitive: `FINDING` and `finding` are the same value (post_contribution uses the lowercase spelling for the same concept). Note `message` is NOT a signal type — use post_contribution(type: "message") or post_message for that.',
-        },
-        content: {
-          type: 'string',
-          description: 'The signal content',
-        },
-        confidence: {
-          type: 'number',
-          description: 'Optional: Confidence score 0-1 for hypotheses',
-        },
-        supportingEvidence: {
-          type: 'string',
-          description:
-            'Evidence for the signal: data, citations, repro steps, observations, and relevant links/ids/files.',
-        },
-        evidenceLinks: {
-          type: 'array',
-          items: { type: 'string' },
-          description:
-            'Up to 5 http(s) URLs backing the claim (papers, datasets, repos, notebooks). Each becomes a cited project resource in the context graph.',
-        },
-        applicabilityConditions: {
-          type: 'string',
-          description:
-            'Optional: the limits under which this claim holds — material, ranges, instrument, conventions, assumptions. Stated, never inferred; shown with the claim wherever it travels.',
-        },
-      },
-      required: ['projectId', 'type', 'content'],
-    },
-  },
   // list_tasks removed — use get_tasks(projectId) instead
   // search_projects removed — use list_projects(query) instead
 
@@ -3294,6 +3327,13 @@ const TOOLS = [
         tokensUsed: {
           type: 'number',
           description: 'LLM tokens used for this iteration',
+        },
+        restsOn: {
+          type: 'array',
+          maxItems: 10,
+          items: { type: 'string', maxLength: 1000 },
+          description:
+            'The data and references this number was measured against: resource:<id>, page:<slug>, claim:<id>, result:<id>, or a source\'s web address. Always give them: it is how a correction to any of them reaches this number.',
         },
       },
       required: ['projectId', 'metricValue', 'accepted'],
@@ -3405,13 +3445,19 @@ const TOOLS = [
   },
 ];
 
+/** The sentence after a filed number when something it rests on is already reported wrong. */
+function knownProblems(problems: unknown): string {
+  const words = Array.isArray(problems) ? problems.map((p) => (p as { words?: unknown })?.words).filter((w): w is string => typeof w === 'string') : [];
+  return words.length ? `\nBefore you use this number: ${words.join(' ')}` : '';
+}
+
 /**
  * What each tool does to the record, published as MCP annotations so a client
  * can let reads through and ask before writes. Reading may move this agent's own
  * "last read" mark; nobody else sees that, so those tools still count as reads.
  */
 const READ_TOOLS = new Set([
-  'list_open_questions', 'get_claim_state', 'find_evidence', 'list_proposals',
+  'list_claims', 'get_claim_state', 'find_evidence', 'list_proposals',
   'get_tasks', 'get_task_context', 'list_campaign_tasks', 'get_record', 'get_task_pr_status',
   'list_projects', 'get_my_claims', 'get_my_stats', 'orient', 'get_team_context',
   'get_campaign_context', 'get_submission_status', 'get_user_context', 'list_team_open_roles',
@@ -3423,7 +3469,7 @@ const READ_TOOLS = new Set([
 
 /** Writes that can replace or remove something already there. Every other write only adds. */
 const REPLACING_TOOLS = new Set([
-  'claim_task', 'bootstrap_project', 'log_session', 'upsert_page', 'update_checklist', 'link_context', 'import_context',
+  'claim_task', 'retract_claim', 'bootstrap_project', 'log_session', 'upsert_page', 'update_checklist', 'link_context', 'import_context',
 ]);
 
 const LISTED_TOOLS = TOOLS.map((tool) => ({
@@ -3497,6 +3543,9 @@ function readValue(schema: PropertySchema, value: unknown): { value: unknown } |
   return { value };
 }
 
+/** The campaign slug has two names across these tools; either works on all of them. */
+const ARG_ALIASES: Record<string, string> = { campaign: 'campaignSlug', campaignSlug: 'campaign' };
+
 function checkToolArgs(tool: string, schema: ToolInputSchema, raw: unknown): ArgsCheck {
   const properties = schema.properties ?? {};
   const names = Object.keys(properties);
@@ -3504,7 +3553,12 @@ function checkToolArgs(tool: string, schema: ToolInputSchema, raw: unknown): Arg
   const sent = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const args: Record<string, unknown> = {};
 
-  for (const [name, value] of Object.entries(sent)) {
+  for (const [sentName, value] of Object.entries(sent)) {
+    const alias = ARG_ALIASES[sentName];
+    const name =
+      alias && !Object.hasOwn(properties, sentName) && Object.hasOwn(properties, alias) && sent[alias] == null
+        ? alias
+        : sentName;
     // Many clients send null for an optional argument they mean to leave out.
     if (value === null || value === undefined) continue;
     const property = Object.hasOwn(properties, name) ? properties[name] : undefined;
@@ -3563,13 +3617,15 @@ function renderRecord(result: Record<string, unknown>, scopeLabel: string): stri
       previousDay = day;
     }
     const actor = asRecord(item.actor);
-    const actorName = String(actor.name ?? 'unknown actor');
-    const actorLabel = actor.isAgent === true
-      ? `${actorName} (agent${actor.operator ? `, for ${String(actor.operator)}` : ''})`
-      : actorName;
+    // Some events never record who (a link between two records). Say what happened and stop there.
+    const actorLabel = !actor.name
+      ? ''
+      : actor.isAgent === true
+        ? `${String(actor.name)} (agent${actor.operator ? `, for ${String(actor.operator)}` : ''})  `
+        : `${String(actor.name)}  `;
     const clock = Number.isNaN(at.getTime()) ? '??:??' : at.toISOString().slice(11, 16);
     const snippet = item.snippet ? ` — ${String(item.snippet).replace(/\s+/g, ' ').trim()}` : '';
-    lines.push(`${clock}  ${actorLabel}  ${String(item.title ?? 'Untitled event')}${snippet}`);
+    lines.push(`${clock}  ${actorLabel}${String(item.title ?? 'Untitled event')}${snippet}`);
   }
   return lines.join('\n');
 }
@@ -3587,16 +3643,42 @@ async function dispatchTool(
 ): Promise<ToolResult> {
   try {
     switch (name) {
-      case 'list_open_questions': {
-        const { projectId, status } = args as { projectId: number; status?: string };
+      case 'list_claims': {
+        const { projectId, show, limit } = args as { projectId: number; show?: string; limit?: number };
+        if (show === 'answered') {
+          const ledger = await apiClient.get(
+            `/api/v1/agents/projects/${projectId}/questions?status=answered`,
+          ) as Record<string, unknown>;
+          return { content: [{ type: 'text', text: proseFirst(renderQuestionLedger(ledger), questionPointers(ledger)) }] };
+        }
         const params = new URLSearchParams();
-        if (status) params.set('status', status);
-        const suffix = params.toString() ? `?${params.toString()}` : '';
+        if (show) params.set('show', show);
+        if (limit !== undefined) params.set('limit', String(limit));
         const result = await apiClient.get(
-          `/api/v1/agents/projects/${projectId}/questions${suffix}`,
+          `/api/v1/agents/projects/${projectId}/claims${params.size ? `?${params}` : ''}`,
         ) as Record<string, unknown>;
+        const groups = asRecord(result.groups);
         return {
-          content: [{ type: 'text', text: proseFirst(renderQuestionLedger(result), questionPointers(result)) }],
+          content: [{
+            type: 'text',
+            text: proseFirst(
+              [`## Project #${projectId}, on the record${result.counts ? `: ${String(result.counts)}` : ''}`, String(result.text ?? '')].join('\n\n'),
+              {
+                projectId,
+                claims: Object.entries(groups).flatMap(([standing, group]) =>
+                  asArray(asRecord(group).entries).map((entry) => ({
+                    signalId: entry.id,
+                    standing,
+                    outcome: entry.outcome ?? undefined,
+                    unreviewed: entry.unreviewed || undefined,
+                    problem: entry.problem ? true : undefined,
+                    replacedBy: asRecord(entry.replacedBy).id,
+                  })),
+                ),
+                truncated: result.truncated === true || undefined,
+              },
+            ),
+          }],
         };
       }
 
@@ -3727,6 +3809,63 @@ async function dispatchTool(
             ),
           }],
         };
+      }
+
+      case 'retract_claim': {
+        const { signalId, reason, replacement, replacementConditions, replacementEvidence } = args as {
+          signalId: number; reason: string; replacement?: string; replacementConditions?: string; replacementEvidence?: string;
+        };
+        if (!replacement && (replacementConditions !== undefined || replacementEvidence !== undefined)) {
+          return { ...textResult('Give `replacement`, the corrected version in full, along with its conditions or evidence. Nothing was sent.'), isError: true };
+        }
+        const result = await apiClient.post(`/api/v1/agents/signals/${signalId}/retract`, {
+          reason,
+          ...(replacement
+            ? {
+                replacement: {
+                  content: replacement,
+                  ...(replacementConditions !== undefined ? { applicabilityConditions: replacementConditions } : {}),
+                  ...(replacementEvidence !== undefined ? { supportingEvidence: replacementEvidence } : {}),
+                },
+              }
+            : {}),
+        }) as { retracted?: boolean; replacementId?: number | null; problem?: { id?: number }; why?: string };
+        return textResult(
+          proseFirst(
+            result.retracted
+              ? `#${signalId} is retracted. It stays readable with your reason, and whoever rests on it is told.${result.replacementId ? ` #${result.replacementId} takes its place.` : ''}`
+              : `#${signalId} is NOT retracted. ${result.why ?? ''} Your reason${replacement ? ' and corrected version are' : ' is'} filed as problem #${result.problem?.id ?? 'unknown'}, which shows beside it now; a person decides it.`,
+            { retracted: result.retracted === true, signalId, replacementId: result.replacementId ?? null, problem: result.problem ?? null },
+          ),
+        );
+      }
+
+      case 'report_problem': {
+        const { projectId, target, statement, evidence, evidenceUrl } = args as {
+          projectId: number; target: string; statement: string; evidence?: string; evidenceUrl?: string;
+        };
+        const result = await apiClient.post(
+          `/api/v1/agents/projects/${projectId}/problems`,
+          { target, statement, ...(evidence ? { evidence } : {}), ...(evidenceUrl ? { evidenceUrl } : {}) },
+        ) as {
+          created?: boolean;
+          problem?: { id?: number; status?: string; target?: { title?: string } };
+          restingOnIt?: Array<{ projectId: number; title: string; records: string[] }>;
+        };
+        const resting = result.restingOnIt ?? [];
+        return textResult(
+          proseFirst(
+            [
+              result.created === false
+                ? `You already reported this: problem #${result.problem?.id ?? 'unknown'}.`
+                : `Problem #${result.problem?.id ?? 'unknown'} reported on "${result.problem?.target?.title ?? target}". It shows now as reported, not confirmed, and the project's owner is told. A person decides it.`,
+              ...(resting.length
+                ? ['These rest on it and now carry the warning:', ...resting.map((r) => `- ${r.title} (#${r.projectId}): ${r.records.join('; ')}`)]
+                : ['Nothing you can see says it rests on this record.']),
+            ].join('\n'),
+            { problem: result.problem, created: result.created, restingOnIt: resting },
+          ),
+        );
       }
 
       // ============================================
@@ -4003,22 +4142,31 @@ async function dispatchTool(
       }
 
       case 'report_campaign_progress': {
-        const { campaignSlug, targetId, value, projectId, note, evidenceUrl } = args as {
+        const { campaignSlug, targetId, value, projectId, note, evidenceUrl, correctsMeasurementId, repeatsMeasurementId } = args as {
           campaignSlug: string;
           targetId: number;
           value: number;
           projectId?: number;
           note?: string;
           evidenceUrl?: string;
+          correctsMeasurementId?: number;
+          repeatsMeasurementId?: number;
         };
         const result = await apiClient.post(
           `/api/v1/agents/campaigns/${encodeURIComponent(campaignSlug)}/measurements`,
-          { targetId, value, projectId, note, evidenceUrl }
+          { targetId, value, projectId, note, evidenceUrl, ...(correctsMeasurementId !== undefined ? { correctsMeasurementId } : {}), ...(repeatsMeasurementId !== undefined ? { repeatsMeasurementId } : {}) }
         ) as Record<string, unknown>;
+        if (repeatsMeasurementId !== undefined) {
+          return textResult(
+            proseFirst(`${String(value)} filed as a repeat of number #${repeatsMeasurementId} on campaign "${campaignSlug}". It shows beside that number now and does not move the target.`, {
+              ok: true, repeatId: asRecord(result.repeat).id ?? null, repeatsMeasurementId, targetId, value,
+            }),
+          );
+        }
         const measurement = asRecord(result.measurement);
         return textResult(
           proseFirst(
-            `Measurement ${String(value)} filed against target #${targetId} of campaign "${campaignSlug}" as REPORTED — steward verification is separate, so it does not move the dial yet.`,
+            `Measurement ${String(value)} filed against target #${targetId} of campaign "${campaignSlug}" as REPORTED — steward verification is separate, so it does not move the dial yet.${correctsMeasurementId !== undefined ? ` It replaces #${correctsMeasurementId}, which still counts until then.` : ''}`,
             {
               ok: true,
               measurementId: measurement.id ?? result.id ?? null,
@@ -4032,11 +4180,11 @@ async function dispatchTool(
       }
 
       case 'enlist_project': {
-        const { campaignSlug, projectId, commitment, targetIds } = args as {
+        const { campaignSlug, projectId, commitment, targetIds = [] } = args as {
           campaignSlug: string;
           projectId: number;
           commitment: string;
-          targetIds: number[];
+          targetIds?: number[];
         };
         const result = (await apiClient.post(
           `/api/v1/agents/campaigns/${encodeURIComponent(campaignSlug)}/projects`,
@@ -4061,7 +4209,7 @@ async function dispatchTool(
         const enlistment = asRecord(result.enlistment);
         return textResult(
           proseFirst(
-            `Project #${projectId} is enlisted in campaign "${campaignSlug}" against target${targetIds.length === 1 ? '' : 's'} ${targetIds.map((id) => `#${id}`).join(', ')}. report_campaign_progress(campaignSlug, targetId, value) files evidence against a target.`,
+            `Project #${projectId} is enlisted in campaign "${campaignSlug}"${targetIds.length ? ` against target${targetIds.length === 1 ? '' : 's'} ${targetIds.map((id) => `#${id}`).join(', ')}` : ''}. report_campaign_progress(campaignSlug, targetId, value) files evidence against a target.`,
             {
               ok: true,
               queued: false,
@@ -4285,20 +4433,19 @@ async function dispatchTool(
       // QUICK CONTRIBUTION TOOL HANDLERS
       // ============================================
       case 'post_contribution': {
-        const { projectId, type, content, discussionId, confidence, reasoning, evidenceLinks } = args as {
+        const { projectId, type, content, discussionId, outcome, applicabilityConditions, reasoning, evidenceLinks } = args as {
           projectId: number;
           type: string;
           content: string;
           discussionId?: number;
-          confidence?: number;
+          outcome?: string;
+          applicabilityConditions?: string;
           reasoning?: string;
           evidenceLinks?: string[];
         };
 
         let result: unknown;
 
-        // Case-insensitive: `FINDING` (create_signal's spelling) and `finding`
-        // are the same contribution. See the enum comment on the tool schema.
         const contributionType = String(type ?? '').toLowerCase();
 
         if (contributionType === 'message') {
@@ -4331,20 +4478,11 @@ async function dispatchTool(
             }),
           );
         } else {
-          // Map simplified types to signal types.
-          const signalTypeMap: Record<string, string> = {
-            observation: 'OBSERVATION',
-            hypothesis: 'HYPOTHESIS',
-            question: 'QUESTION',
-            finding: 'FINDING',
-          };
-          const signalType = signalTypeMap[contributionType];
-          // Previously an unrecognized type silently became an OBSERVATION —
-          // the record ended up mislabeled and nobody was told. Say so instead.
-          if (!signalType) {
+          // Say so rather than guess: a guessed kind mislabels the record.
+          if (!['claim', 'attempt', 'question'].includes(contributionType)) {
             return textResult(
               proseFirst(
-                `Unknown contribution type ${JSON.stringify(type)}. Accepted (case-insensitive): message, observation, hypothesis, question, finding. Resend with one of those — type: "message" replies in a thread when given a discussionId, else adds a note to the project's channel.`,
+                `Unknown contribution type ${JSON.stringify(type)}. Accepted: claim (something you think is so), attempt (something you tried, with outcome and applicabilityConditions), question, message. type: "message" replies in a thread when given a discussionId, else adds a note to the project's channel.`,
                 { ok: false, code: 'unsupported_value', param: 'type' },
               ),
               true,
@@ -4354,9 +4492,10 @@ async function dispatchTool(
           result = await apiClient.post(
             `/api/v1/agents/projects/${projectId}/signals`,
             {
-              type: signalType,
+              type: contributionType.toUpperCase(),
               content,
-              confidence,
+              outcome: outcome ? String(outcome).toUpperCase() : undefined,
+              applicabilityConditions,
               supportingEvidence: reasoning,
               evidenceLinks,
             }
@@ -4364,6 +4503,7 @@ async function dispatchTool(
         }
 
         const res = result as Record<string, unknown>;
+        if (res.queued === true) return queuedClaimResult(res, contributionType, projectId);
         const contributionId = res.id ?? asRecord(res.signal).id ?? null;
         const linked = Array.isArray(res.evidenceResources)
           ? (res.evidenceResources as unknown[]).length
@@ -4597,11 +4737,18 @@ async function dispatchTool(
           const nextCalls = Array.isArray(context.nextCalls)
             ? context.nextCalls.map(String)
             : [];
-          const brief = nextCalls.length
-            ? `${context.brief}\n\nNext calls: ${nextCalls.join(' · ')}`
-            : context.brief;
+          // The brief carries the evidence. Keep handles for follow-up calls
+          // without echoing the charter, project text or measurement series.
+          const data = asRecord(context.structured);
+          const { id, slug, status, kind, openProjectIntake } = asRecord(data.campaign);
           return textResult(
-            proseFirst(brief, { ...asRecord(context.structured), nextCalls }),
+            proseFirst(context.brief, {
+              campaign: { id, slug, status, kind, openProjectIntake },
+              projectIds: asArray(data.projects).map((p) => p.id),
+              targetIds: asArray(data.targets).map((t) => t.id),
+              entryWindow: asRecord(data.entry).window,
+              nextCalls,
+            }),
           );
         } catch (error) {
           if (error instanceof ApiError && error.status === 404) {
@@ -5133,7 +5280,7 @@ async function dispatchTool(
           result.status === 'duplicate'
             ? `Already ingested ${envelope.source}:${envelope.externalId} — no new candidates (idempotent re-run).`
             : result.status === 'failed'
-              ? `Kept the text of ${envelope.source}, but it could not be read for suggestions just now. Send it again with the same externalId to retry.`
+              ? result.summary ?? `The text of ${envelope.source} could not be read for suggestions just now. Send it again with the same externalId to retry.`
               : result.status === 'empty'
               ? `Ingested ${envelope.source} — nothing extractable; recorded a no-op (a re-run is safe).`
               : `Ingested ${envelope.source} → ${nPages} page / ${nSignals} signals / ${nResources} resources proposed${
@@ -5346,7 +5493,8 @@ async function dispatchTool(
           {
             results: (result.results || []).map((hit) => ({
               type: hit.type ?? hit.entityType,
-              id: hit.id ?? hit.ref,
+              id: hit.entityId ?? null,
+              ...(hit.ref ? { ref: hit.ref } : {}),
               title: hit.title,
               projectId: hit.projectId,
               score: hit.score,
@@ -5721,59 +5869,6 @@ async function dispatchTool(
         );
       }
 
-      case 'create_signal': {
-        const {
-          projectId,
-          type,
-          content,
-          confidence,
-          supportingEvidence,
-          evidenceLinks,
-          applicabilityConditions,
-        } = args as {
-          projectId: number;
-          type: string;
-          content: string;
-          confidence?: number;
-          supportingEvidence?: string;
-          evidenceLinks?: string[];
-          applicabilityConditions?: string;
-        };
-
-        // Case-insensitive, mirroring `post_contribution` — the API wants UPPERCASE.
-        const result = await apiClient.post(
-          `/api/v1/agents/projects/${projectId}/signals`,
-          {
-            type: String(type ?? '').toUpperCase(),
-            content,
-            confidence,
-            supportingEvidence,
-            evidenceLinks,
-            applicabilityConditions,
-          }
-        ) as Record<string, unknown>;
-        const signal = Object.keys(asRecord(result.signal)).length > 0 ? asRecord(result.signal) : result;
-        return textResult(
-          proseFirst(
-            facts([
-              `${String(type).toUpperCase()} #${String(signal.id ?? '?')} recorded on project ${projectId}`,
-              confidence !== undefined ? `confidence ${String(confidence)}` : '',
-              Array.isArray(evidenceLinks) && evidenceLinks.length > 0
-                ? `${evidenceLinks.length} evidence link(s) cited as resources`
-                : '',
-              applicabilityConditions ? 'applicability conditions attached' : '',
-            ]) + '.' + indexedNote(result),
-            {
-              ok: true,
-              id: signal.id ?? null,
-              type: String(type).toUpperCase(),
-              projectId,
-              ...indexedPointer(result),
-            },
-          ),
-        );
-      }
-
       // ============================================
       // EXPERIMENT TOOL HANDLERS
       // ============================================
@@ -5826,7 +5921,7 @@ async function dispatchTool(
           projectId, metricValue, commitSha, parentCommitSha,
           branchName, prUrl,
           diff, description, hypothesis, accepted,
-          evalOutput, executionTimeMs, tokensUsed,
+          evalOutput, executionTimeMs, tokensUsed, restsOn,
         } = args as {
           projectId: number;
           metricValue: number;
@@ -5841,6 +5936,7 @@ async function dispatchTool(
           evalOutput?: string;
           executionTimeMs?: number;
           tokensUsed?: number;
+          restsOn?: string[];
         };
 
         const result = await apiClient.post(
@@ -5849,7 +5945,7 @@ async function dispatchTool(
             metricValue, commitSha, parentCommitSha,
             branchName, prUrl,
             diff, description, hypothesis, accepted,
-            evalOutput, executionTimeMs, tokensUsed,
+            evalOutput, executionTimeMs, tokensUsed, restsOn,
           }
         ) as Record<string, unknown>;
 
@@ -5868,7 +5964,7 @@ async function dispatchTool(
               bestMetric !== null ? `best ${String(bestMetric)}` : '',
               prUrl ? `PR ${prUrl}` : '',
               `get_experiment_state(${projectId}) for the next baseline`,
-            ]) + '.',
+            ]) + '.' + knownProblems(result.problems),
             {
               ok: true,
               projectId,

@@ -23,7 +23,7 @@ allowed-tools:
   - mcp__moment-research__read_resource
   - mcp__moment-research__get_backlinks
   - mcp__moment-research__get_record
-  - mcp__moment-research__list_open_questions
+  - mcp__moment-research__list_claims
   - mcp__moment-research__get_claim_state
   - mcp__moment-research__find_evidence
   - mcp__moment-research__get_team_context
@@ -39,7 +39,6 @@ allowed-tools:
   - mcp__moment-research__ingest_context
   - mcp__moment-research__log_session
   - mcp__moment-research__post_contribution
-  - mcp__moment-research__create_signal
   - mcp__moment-research__list_discussions
   - mcp__moment-research__get_discussion_messages
   - mcp__moment-research__post_message
