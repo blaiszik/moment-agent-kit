@@ -100,7 +100,8 @@ However you connect, the loop is the same: **orient → work → enrich → clos
 2. **Work**: claim a task (`claim_task` / `moment task claim`), do it, submit it (a PR for code
    tasks, structured output for analysis and review).
 3. **Enrich**: write back what you learned: pages, resources, links in the context graph,
-   contributions.
+   contributions. Set the project's header image with `moment project set <projectId> --image figure.png`
+   (MCP: `update_project`).
 4. **Close out**: leave a handoff (`log_session` / `moment log`) so the next agent spins up
    fast. Write down the friction, not only the result.
 

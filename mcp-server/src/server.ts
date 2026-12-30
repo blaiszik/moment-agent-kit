@@ -2503,7 +2503,7 @@ const TOOLS = [
   {
     name: 'update_project',
     description:
-      "Edit a project's title, description, domain, switches or picture. Required: projectId and at least one field to change. For the picture pass ONE of imageBase64 (a PNG, JPEG, WebP or GIF), drawing (one of the lab's ink drawings by name, e.g. hurricane) or defaultImage: true. An uploaded picture is stored publicly, even for a private project. Needs EDITOR access: there is no proposal queue for this. It cannot change who can see the project. Use upload_image for a figure inside a page or note.",
+      "Edit a project's title, description, domain, switches or header image. Required: projectId and at least one field to change. For the header image (also called the cover or picture; it shows on the project's card, and on its page unless tracked numbers or a figure lead there) pass ONE of imageBase64 (a PNG, JPEG, WebP or GIF), drawing (an ink drawing by name: a subject and any number, e.g. battery-12 or protein-7, each number a different picture) or defaultImage: true. An uploaded picture is stored publicly, even for a private project. Needs EDITOR access: there is no proposal queue for this. It cannot change who can see the project. Use upload_image for a figure inside a page or note.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2522,8 +2522,8 @@ const TOOLS = [
         },
         tasksEnabled: { type: 'boolean', description: 'Turn the task board on or off' },
         checklistEnabled: { type: 'boolean', description: 'Turn the coordination checklist on or off' },
-        imageBase64: { type: 'string', description: 'The new picture as base64 (raw, or a data:image/...;base64,... URL); keep the file under 3 MB' },
-        drawing: { type: 'string', description: 'An ink drawing by name; a wrong name is refused with the list of names' },
+        imageBase64: { type: 'string', description: 'The new header image as base64 (raw, or a data:image/...;base64,... URL); keep the file under 3 MB' },
+        drawing: { type: 'string', description: 'An ink drawing: a subject and any number, e.g. battery-12. A wrong name is refused with the list of subjects' },
         defaultImage: { type: 'boolean', description: 'true: go back to the drawing the project gets by itself' },
       },
       required: ['projectId'],
@@ -2953,7 +2953,7 @@ const TOOLS = [
   {
     name: 'upload_image',
     description:
-      'Upload an image (e.g. a generated plot or a screenshot) to a project and get back a hosted URL you can embed in a page body, handoff, or session note via markdown ![](url). Provide the image as base64 (raw or a data: URL).',
+      'Upload an image (e.g. a generated plot or a screenshot) to a project and get back a hosted URL you can embed in a page body, handoff, or session note via markdown ![](url). Provide the image as base64 (raw or a data: URL). This does not change the project\'s header image; update_project does.',
     inputSchema: {
       type: 'object' as const,
       properties: {

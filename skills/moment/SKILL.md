@@ -1,6 +1,6 @@
 ---
 name: moment
-description: Read and write Moment project context. Orient on a project's brief and handoff, read its pages and resources, search the lab's context graph, attach a repository (.moment.json), add pages or resources, import meeting notes, and close out a session with `moment log` or log_session. Use when the user mentions Moment, a Moment project, brief, handoff, or close-out, wants meeting notes or a transcript (Zoom, Granola) sorted into their projects or an agenda from them, a `.moment.json` file, the `moment` CLI, or the moment-research MCP tools. Claiming and submitting research tasks belongs to the burn skill.
+description: Read and write Moment project context. Orient on a project's brief and handoff, read its pages and resources, search the lab's context graph, attach a repository (.moment.json), add pages or resources, set a project's header image, import meeting notes, and close out a session with `moment log` or log_session. Use when the user mentions Moment, a Moment project, brief, handoff, or close-out, wants meeting notes or a transcript (Zoom, Granola) sorted into their projects or an agenda from them, a `.moment.json` file, the `moment` CLI, or the moment-research MCP tools. Claiming and submitting research tasks belongs to the burn skill.
 allowed-tools:
   - Agent
   - Bash
@@ -43,6 +43,7 @@ allowed-tools:
   - mcp__moment-research__get_discussion_messages
   - mcp__moment-research__post_message
   - mcp__moment-research__create_project
+  - mcp__moment-research__update_project
   - mcp__moment-research__bootstrap_project
   - mcp__moment-research__get_tasks
   - mcp__moment-research__get_task_context
@@ -62,6 +63,7 @@ Moment holds a research project's shared context: the handoff (next step, what w
 - **Attach a repository.** Follow [attach a repository](reference.md#attach-a-repository). This changes local routing only.
 - **Create a project.** Use `bootstrap_project`, which reuses a same-title project instead of duplicating it; see [cold start](reference.md#cold-start). Reading context does not authorize creating a project.
 - **Enrich.** Add or update a page (`upsert_page` / `moment page`) or attach an artifact (`add_resource` / `moment project add-resource`).
+- **Set the header image** (also called the cover or project picture). `moment project set <project> --image <file>` for a picture you have, or `--drawing battery-12` for one of the lab's ink drawings (MCP: `update_project`). `upload_image` does not do this: it only hosts a figure for a page. Follow [header image](reference.md#header-image).
 - **Bring in meeting notes** (Zoom, Granola, a transcript), or draft the next agenda. Follow [meetings](references/meetings.md): an agent sorts the notes by project and compares them with each Brief, the person approves the lines, and only then do you write.
 - **Close out** after substantive project work; see below.
 - **Claim and submit tasks** with the burn skill, only when the user asked for task-queue work.

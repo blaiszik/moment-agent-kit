@@ -1466,6 +1466,7 @@ def upload(
 ) -> None:
     """Upload an image and print the markdown that embeds it in a page or note.
 
+    This does not change the project's header image; moment project set --image does.
     A bar or line chart needs no image: a ```chart block draws it from its numbers (moment discussion style).
     """
     try:
@@ -1766,11 +1767,11 @@ def project_set(
     domain: Optional[str] = typer.Option(None, "--domain"),
     tasks_enabled: Optional[bool] = typer.Option(None, "--tasks-enabled/--no-tasks-enabled"),
     checklist_enabled: Optional[bool] = typer.Option(None, "--checklist-enabled/--no-checklist-enabled"),
-    image: Optional[Path] = typer.Option(None, "--image", help="A picture for the project's card and page: png, jpg, gif or webp, up to 3 MB. Stored publicly, even for a private project."),
-    drawing: Optional[str] = typer.Option(None, "--drawing", help="Use one of the lab's ink drawings by name, e.g. hurricane."),
+    image: Optional[Path] = typer.Option(None, "--image", help="The header image for the project's card and page: png, jpg, gif or webp, up to 3 MB. Stored publicly, even for a private project."),
+    drawing: Optional[str] = typer.Option(None, "--drawing", help="Use one of the lab's ink drawings as the header image: a subject and any number, e.g. battery-12."),
     default_image: bool = typer.Option(False, "--default-image", help="Go back to the drawing the project gets by itself."),
 ) -> None:
-    """Change a project's title, description, domain, switches or picture (EDITOR access required)."""
+    """Change a project's title, description, domain, switches or header image (EDITOR access required)."""
     payload: dict = {
         key: value
         for key, value in {

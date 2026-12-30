@@ -124,7 +124,8 @@ Any node a Moment surface names (a read order entry, packet item, backlink, or s
 | MCP | CLI | Notes |
 |---|---|---|
 | `upsert_page(projectId, title, body, slug?, icon?, pinned?, role?, ifVersion?)` | `moment page [PROJECT] --title … --body -\|--body-file … [--slug] [--pinned/--unpinned] [--role] [--if-version]` | The same slug updates in place. `pinned` makes the page must-read, pulled in full into `orient`; omit it to leave the pin unchanged. `role` ∈ BRIEF · SPEC · PLAN · DECISION · REPORT · REFERENCE · NOTE (inferred when omitted). A stale `ifVersion` returns 409 `version_conflict` with the current page. Markdown supports `![](url)` images and YouTube links. |
-| `upload_image(projectId, base64, filename?)` | — | Hosts a figure and returns a URL to embed. |
+| `upload_image(projectId, base64, filename?)` | `moment upload FILE [-p …] [--alt …]` | Hosts a figure and returns a URL to embed in a page or note. It does not change the project's header image; `update_project` does. |
+| `update_project(projectId, title?, description?, domain?, tasksEnabled?, checklistEnabled?, imageBase64?\|drawing?\|defaultImage?)` | `moment project set [PROJECT] [--title] [--description] [--domain] [--image FILE\|--drawing NAME\|--default-image]` | Edits the project itself, its [header image](#header-image) included. Needs edit access: there is no proposal queue, so a viewer's key gets 403. |
 | `add_resource(projectId, uri, title?, kind?, summary?, role?, accessNote?, isWorkSurface?)` | `moment project add-resource [PROJECT] URI [--kind] [--role] [--summary]` | One whole artifact by resolvable URL, deduplicated, kind auto-detected. `kind` ∈ DATASET · CODE_REPO · PAPER · PROTOCOL · MODEL · COMPUTE_ENV · NOTEBOOK · DOCUMENT · ENDPOINT · DASHBOARD · OTHER. `role` ∈ BACKGROUND · INPUT · OUTPUT · TOOL · REFERENCE. |
 | `link_context(projectId, from, to, kind, note?, remove?)` | — | A typed edge between refs: `page:slug`, `resource:<id or uri>`, `signal:id`, `task:id`, `session_note:id`, `submission:id`, `discussion:id`, `packet:id`, `project:<this project>`, or a bare slug. `kind` ∈ SUPERSEDES · REFUTES · CONTRADICTS · EVIDENCE_FOR · DEPENDS_ON · PART_OF · DUPLICATES · ANSWERS · REPRODUCES. `remove:true` deletes the edge. |
 | `ingest_context(projectId, text, source?, title?, participants?, occurredAt?, uri?, externalId?)` | `moment ingest FILE [--dry-run]` | Turns a transcript, thread, or paper (text or PDF) into reviewable candidates: a summary page, signals, and a note. Nothing publishes automatically. Needs edit access. |
@@ -171,6 +172,8 @@ Enums:
 
 **Add a page.** `upsert_page(N, title, body, slug:"stable-slug")`; set `pinned:true` only for conventions every agent must read. For a figure, `upload_image` then embed `![](url)`. When it replaces an older page, `link_context(N, "page:new", "page:old", "SUPERSEDES")`.
 
+**Set the header image.** `moment project set N --image figure.png`; see [header image](#header-image).
+
 **Close out.** `log_session(N, note, handoff:{nextStep, watchOut, …})` with only the changed fields; see [close-out](references/close-out.md).
 
 ## Cold start
@@ -197,6 +200,25 @@ EOF
 ```
 
 Use the separate calls (`create_project`, `upsert_page`, `add_resource`, `log_session`) only to enrich a project that already exists. A repository-linked project with a thin brief can be seeded from its README with `import_context(projectId)`.
+
+## Header image
+
+A project's header image (its cover, or picture) shows on its card and on its page. Change it only when asked to: a new one replaces the old one, and Moment keeps no earlier copy to go back to. Give exactly one of these:
+
+| You want | CLI | MCP `update_project` |
+|---|---|---|
+| A picture you have (PNG, JPEG, WebP or GIF, under 3 MB) | `moment project set N --image figure.png` | `imageBase64` |
+| One of the lab's ink drawings | `moment project set N --drawing battery-12` | `drawing:"battery-12"` |
+| The drawing the project gets by itself | `moment project set N --default-image` | `defaultImage:true` |
+
+- **Prefer the CLI for a file.** It reads the file for you; over MCP the whole image has to be written out as base64 in the call. Send the file itself: a web address, or the URL `upload_image` returns, is not accepted.
+- **Pick a picture that survives cropping.** Cards crop to about 4:3, so use a landscape image near 1200 px wide with the subject in the middle and no small text at the edges. The project page shows the whole image.
+- **Uploads are public**, even on a private project, because cards and link previews show them. Don't upload unpublished results or anything private without the person's word, and use only images the project has the right to show.
+- **A drawing's name** is a subject and any number (`protein-7`, `storm-3`); each number is a different picture. A wrong name is refused with the list of subjects. See one before you set it at `<server>/ink/battery-12.svg`.
+- **It needs edit access.** Without it the call returns 403 and nothing is queued; ask someone who can edit the project.
+- **It may not lead the project page.** Tracked numbers come first there, then a figure or structure from the project's pages, then this image. It still shows on the project's card, so if the page looks unchanged, check the card before you upload it again.
+
+A new project gets a drawing by itself, so `bootstrap_project` takes no image: create the project, then set one. People change it on the project page under **More for this page → Change image**.
 
 ## Reporting to the user
 
