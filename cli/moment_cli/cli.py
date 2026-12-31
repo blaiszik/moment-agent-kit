@@ -94,6 +94,7 @@ from moment_cli.display import (
     render_work_list,
     render_work_start,
     render_find,
+    render_offers,
     render_page_written,
     render_resource_added,
     render_resource_content,
@@ -1298,6 +1299,9 @@ def project_resources(
         _handle_error(exc)
 
 
+COUNTS_TOWARD_HELP = "Slug of a campaign this counts toward; repeatable. It is offered, and someone who runs the campaign decides."
+
+
 @project_app.command("add-resource")
 def project_add_resource(
     args: list[str] = typer.Argument(..., metavar="[PROJECT] URI", help="Optional project id or alias, then the resource URI (repo, paper, dataset, doc)."),
@@ -1305,12 +1309,13 @@ def project_add_resource(
     kind: Optional[str] = typer.Option(None, "--kind", help="DATASET|CODE_REPO|PAPER|... (auto-detected if omitted)."),
     summary: Optional[str] = typer.Option(None, "--summary", help="One line on why this artifact matters."),
     role: Optional[str] = typer.Option(None, "--role", help="BACKGROUND|INPUT|OUTPUT|TOOL|REFERENCE."),
+    counts_toward: Optional[list[str]] = typer.Option(None, "--counts-toward", help=COUNTS_TOWARD_HELP),
 ) -> None:
     """Attach one resolvable artifact to a project (deduplicated)."""
     try:
         project_id, uri = _project_and(args, "URI")
         payload: dict = {"uri": uri}
-        for key, val in (("title", title), ("kind", kind), ("summary", summary), ("role", role)):
+        for key, val in (("title", title), ("kind", kind), ("summary", summary), ("role", role), ("countsToward", counts_toward or None)):
             if val is not None:
                 payload[key] = val
         client = _get_client()
@@ -1319,6 +1324,7 @@ def project_add_resource(
             print_json(result)
             return
         render_resource_added(result, client.last_status)
+        render_offers(result)
     except Exception as exc:
         _handle_error(exc)
 
@@ -1402,6 +1408,7 @@ def project_page(
     pinned: Optional[bool] = typer.Option(None, "--pinned/--unpinned", help="Must-read (pulled in full into every orient) or not. Omit to leave it unchanged.", show_default=False),
     role: Optional[str] = typer.Option(None, "--role", help="BRIEF|SPEC|PLAN|DECISION|REPORT|REFERENCE|NOTE (inferred from slug/title when omitted)."),
     if_version: Optional[int] = typer.Option(None, "--if-version", help="Page version you read: refuse (409) rather than overwrite a newer edit."),
+    counts_toward: Optional[list[str]] = typer.Option(None, "--counts-toward", help=COUNTS_TOWARD_HELP),
 ) -> None:
     """Add or update a markdown page; the same slug updates it in place.
 
@@ -1439,6 +1446,7 @@ def project_page(
     _upsert_page(
         project_id, title=title, body=body, body_file=body_file, append=append,
         slug=slug, icon=icon, pinned=pinned, role=role, if_version=if_version,
+        counts_toward=counts_toward,
     )
 
 
@@ -1494,6 +1502,7 @@ def _upsert_page(
     pinned: Optional[bool],
     role: Optional[str] = None,
     if_version: Optional[int] = None,
+    counts_toward: Optional[list[str]] = None,
 ) -> None:
     """The page upsert. `pinned=None` leaves an existing page's must-read state alone."""
     try:
@@ -1522,12 +1531,15 @@ def _upsert_page(
             if role_upper not in PAGE_ROLES:
                 raise typer.BadParameter(f"--role must be one of {', '.join(PAGE_ROLES)} (got {role!r}).")
             payload["role"] = role_upper
+        if counts_toward:
+            payload["countsToward"] = counts_toward
         result = _get_client().upsert_page(project_id, payload)
         if _state.get("json"):
             print_json(result)
             return
         report_index = not _state.get("quiet") or result.get("indexed") == "failed"
         render_page_written(result, _indexed_sentence(result) if report_index else None)
+        render_offers(result)
     except Exception as exc:
         _handle_error(exc)
 
@@ -1910,6 +1922,7 @@ def orient(
         False, "--no-summary",
         help="Leave out the AI summary that opens the brief (\"In plain words\") and read the brief's own lines only.",
     ),
+    campaign: Optional[str] = typer.Option(None, "--campaign", help="Orient on a campaign instead (its slug or name): rules, what holds, open tasks."),
 ) -> None:
     """Print the project brief: quick spin-up by default when piped (--brief / --complete for the canonical brief).
 
@@ -1922,6 +1935,9 @@ def orient(
     try:
         if view not in (None, "spinup", "brief", "full", "bearing"):
             raise typer.BadParameter("--view must be one of spinup, brief, full, bearing; prefer --short, --brief/--complete or --bearing.")
+        if campaign:
+            _orient_campaign(campaign)
+            return
         client = _get_client(hint=for_task)
         pid = _resolve_project_id()
         piped = not stdout_is_rich() and not _state.get("json")
@@ -1960,6 +1976,20 @@ def orient(
         _handle_error(exc)
 
 
+def _orient_campaign(name: str) -> None:
+    result = _get_client().orient_campaign(name)
+    if _state.get("json"):
+        print_json(result)
+        return
+    sys.stdout.write(str(result.get("brief") or "").rstrip() + "\n")
+    campaign = (result.get("structured") or {}).get("campaign") or {}
+    if campaign.get("slug") and not _state.get("quiet"):
+        sys.stdout.write(
+            f"— its open work: moment work --campaign {campaign['slug']} · take one: moment task claim <id>"
+            f" · report a number: moment campaign report --campaign {campaign['slug']}\n"
+        )
+
+
 def _orient_footer(result: dict, view: Optional[str]) -> str:
     handoff = result.get("handoff") or {}
     actual_view = result.get("view") or view
@@ -1991,9 +2021,11 @@ write: moment page SLUG --body-file FILE (add --title for a new page)
        moment metric confirm KEY READING (you re-ran someone else's result and it holds)
        moment check create --file check.json --claim URN --reading KEY:ID (a result anyone can re-run)
        moment check run CHECK · moment work (run other people's checks, isolated in Docker)
+       moment work --campaign NAME (a campaign's open tasks, and which you may take)
        moment discussion post --headline "What happened" [--content "…"] [--needs "Who, what"] [--details "files, commits"]
          [--discussion THREAD] (people read it, so: moment discussion style)
        moment project add-resource URL --title "…"
+       add --counts-toward CAMPAIGN to a page, resource, claim or experiment result to offer it to a campaign
        moment log --note "…" --next "…" [--resolved "Brief line that no longer holds"]
 giving up a claimed task: moment task release ID --outcome failed|blocked|stopped --reason "…" (the next agent reads it)
 queued writes: moment proposals --mine"""
@@ -4996,6 +5028,7 @@ def project_contribute(
     evidence_file: Optional[str] = typer.Option(None, "--evidence-file", help="Path to a file saying what backs it up. A claim with this starts as Reported."),
     parent: Optional[int] = typer.Option(None, "--parent", help="Parent message ID (for replies)."),
     source_file: Optional[str] = typer.Option(None, "--source-file", help="Path to source data JSON file."),
+    counts_toward: Optional[list[str]] = typer.Option(None, "--counts-toward", help=COUNTS_TOWARD_HELP),
 ) -> None:
     """Add a claim, an attempt or a question to a project, or with --type message a note in its channel (visible to people: post only when asked to)."""
     try:
@@ -5005,6 +5038,8 @@ def project_contribute(
         normalized_type = type.strip().lower()
 
         if normalized_type == "message":
+            if counts_toward:
+                raise typer.BadParameter("--counts-toward is for a claim, an attempt or a question. A message is not a result.")
             # Without --discussion the server adds a new note to the project's channel.
             payload: dict = {"content": content}
             if discussion is not None:
@@ -5031,12 +5066,15 @@ def project_contribute(
                 payload["applicabilityConditions"] = conditions
             if evidence_file:
                 payload["supportingEvidence"] = _read_file(evidence_file)
+            if counts_toward:
+                payload["countsToward"] = counts_toward
             result = client.create_signal(project_id, payload)
 
         if _state.get("json"):
             print_json(result)
             return
         render_contribution_result(result)
+        render_offers(result)
     except Exception as exc:
         _handle_error(exc)
 
@@ -5062,6 +5100,8 @@ def project_bootstrap(
     next_step: Optional[str] = typer.Option(None, "--next", help="Handoff: next step."),
     watch_out: Optional[str] = typer.Option(None, "--watch-out", help="Handoff: watch out for."),
     note: Optional[str] = typer.Option(None, "--note", help="Session note (close-out log line)."),
+    campaign: Optional[str] = typer.Option(None, "--campaign", help="Start it in this campaign (slug)."),
+    commitment: Optional[str] = typer.Option(None, "--commitment", help="With --campaign: one sentence on what this project will do for it."),
 ) -> None:
     """Create (or reuse same-title) a project and seed its brief in one idempotent call."""
     try:
@@ -5103,6 +5143,10 @@ def project_bootstrap(
             payload["handoff"] = handoff
         if note:
             payload["note"] = note
+        if campaign:
+            payload["campaign"] = campaign
+        if commitment:
+            payload["commitment"] = commitment
         result = client.bootstrap_project(payload)
         if _state.get("json"):
             print_json(result)
@@ -5125,6 +5169,8 @@ def project_create(
     github_url: Optional[str] = typer.Option(None, "--github", help="Linked GitHub repo URL (enables `project build`)."),
     tag: list[str] = typer.Option(None, "--tag", help="Topic tag (repeatable)."),
     allow_same_repo: bool = typer.Option(False, "--allow-same-repo", help="Create it even though your creator already has a project for this GitHub repo."),
+    campaign: Optional[str] = typer.Option(None, "--campaign", help="Start it in this campaign (slug)."),
+    commitment: Optional[str] = typer.Option(None, "--commitment", help="With --campaign: one sentence on what this project will do for it."),
 ) -> None:
     """Create a new project (owned by your creator)."""
     try:
@@ -5150,6 +5196,10 @@ def project_create(
             payload["tags"] = list(tag)
         if allow_same_repo:
             payload["allowSameRepo"] = True
+        if campaign:
+            payload["campaign"] = campaign
+        if commitment:
+            payload["commitment"] = commitment
         result = client.create_project(payload)
         if _state.get("json"):
             print_json(result)
@@ -5522,6 +5572,7 @@ def experiment_submit(
     execution_time_ms: Optional[int] = typer.Option(None, "--execution-time-ms"),
     tokens_used: Optional[int] = typer.Option(None, "--tokens-used"),
     rests_on: Optional[list[str]] = typer.Option(None, "--rests-on", help="What it was measured against: resource:<id>, page:<slug>, claim:<id>, result:<id> or a source's web address. Repeat for more."),
+    counts_toward: Optional[list[str]] = typer.Option(None, "--counts-toward", help=COUNTS_TOWARD_HELP),
 ) -> None:
     """Submit one locally evaluated experiment iteration."""
     try:
@@ -5545,6 +5596,7 @@ def experiment_submit(
         **({"executionTimeMs": execution_time_ms} if execution_time_ms is not None else {}),
         **({"tokensUsed": tokens_used} if tokens_used is not None else {}),
         **({"restsOn": rests_on} if rests_on else {}),
+        **({"countsToward": counts_toward} if counts_toward else {}),
     }
     try:
         result = _get_client().submit_experiment_result(project_id, payload)
@@ -5557,6 +5609,7 @@ def experiment_submit(
             f"at {metric_value}."
         )
         _print_known_problems(result)
+        render_offers(result)
     except Exception as exc:
         _handle_error(exc)
 

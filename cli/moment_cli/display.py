@@ -947,6 +947,12 @@ def write_queued(result: dict) -> bool:
     return True
 
 
+def render_offers(result: dict) -> None:
+    """What came of each campaign named with --counts-toward."""
+    for offer in result.get("countsToward") or []:
+        console.print(Text(str(offer.get("message") or "")))
+
+
 def render_page_written(result: dict, searchable: Optional[str] = None) -> None:
     if write_queued(result):
         return
@@ -1025,6 +1031,15 @@ def _find_reader(hit: dict) -> Optional[str]:
 
 def render_find(payload: dict, quiet: bool = False) -> None:
     hits = payload.get("results") or []
+    campaigns = payload.get("campaigns") or []
+    for campaign in campaigns:
+        asks = campaign.get("question") or campaign.get("goal")
+        console.print(Text(
+            f"CAMPAIGN \"{campaign.get('title') or campaign.get('slug')}\"" + (f" · {asks}" if asks else "")
+            + f" → moment orient --campaign {campaign.get('slug')}"
+        ))
+    if not hits and campaigns:
+        return
     if not hits:
         console.print(Text("No matches. Try other words, or widen the scope (drop -p, --types, --since)."))
         return

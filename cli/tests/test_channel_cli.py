@@ -198,19 +198,3 @@ def test_campaign_report_can_say_a_number_was_measured_again(tmp_path, monkeypat
     assert done.exit_code == 0, done.output
     assert seen[0][2] == {"targetId": 3, "value": 0.41, "note": "Same script, new seed", "repeatsMeasurementId": 8}
     assert "repeat of number #8" in done.output
-
-
-def test_campaign_targets_say_the_rule_and_the_doubt(tmp_path, monkeypatch):
-    """The short listing is what most agents read, so a doubtful number has to say so there."""
-    cfg = _setup_repo(tmp_path, monkeypatch)
-    target = {
-        "id": 33, "name": "Cost", "metricKey": "cost", "unit": "evaluations", "description": "Median over 12 starts; a miss counts as 8,000.",
-        "currentBest": 1539, "currentBestMeasurementId": 215, "targetValue": 2000, "doubt": "In doubt: measured again and got 8000.",
-        "bestReported": {"value": 1224.5, "measurementId": 217},
-    }
-    _serve(monkeypatch, {("GET", "/api/v1/agents/campaigns/osi-llm/context"): {"structured": {"targets": [target]}}})
-    done = CliRunner().invoke(app, ["--config", str(cfg), "--quiet", "campaign", "targets", "osi-llm"])
-    assert done.exit_code == 0, done.output
-    said = " ".join(done.output.split())
-    for words in ("a miss counts as 8,000", "Best verified 1539 evaluations (number #215)", "In doubt: measured again and got 8000.", "not verified: 1224.5"):
-        assert words in said

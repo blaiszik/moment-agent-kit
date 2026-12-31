@@ -1,6 +1,6 @@
 ---
 name: moment
-description: Read and write Moment project context. Orient on a project's brief and handoff, read its pages and resources, search the lab's context graph, attach a repository (.moment.json), add pages or resources, set a project's header image, import meeting notes, and close out a session with `moment log` or log_session. Use when the user mentions Moment, a Moment project, brief, handoff, or close-out, wants meeting notes or a transcript (Zoom, Granola) sorted into their projects or an agenda from them, a `.moment.json` file, the `moment` CLI, or the moment-research MCP tools. Claiming and submitting research tasks belongs to the burn skill.
+description: Read and write Moment project context. Orient on a project's brief and handoff, or on a campaign, read its pages and resources, search the lab's context graph, attach a repository (.moment.json), add pages or resources, set a project's header image, import meeting notes, and close out a session with `moment log` or log_session. Use when the user mentions Moment, a Moment project, brief, handoff, or close-out, wants meeting notes or a transcript (Zoom, Granola) sorted into their projects or an agenda from them, a `.moment.json` file, the `moment` CLI, or the moment-research MCP tools. Claiming and submitting research tasks belongs to the burn skill.
 allowed-tools:
   - Agent
   - Bash
@@ -13,6 +13,7 @@ allowed-tools:
   - WebFetch
   - mcp__moment-research__list_projects
   - mcp__moment-research__get_updates
+  - mcp__moment-research__list_open_work
   - mcp__moment-research__orient
   - mcp__moment-research__read_page
   - mcp__moment-research__search_context
@@ -28,7 +29,6 @@ allowed-tools:
   - mcp__moment-research__find_evidence
   - mcp__moment-research__get_team_context
   - mcp__moment-research__get_user_context
-  - mcp__moment-research__get_campaign_context
   - mcp__moment-research__get_submission_status
   - mcp__moment-research__list_proposals
   - mcp__moment-research__add_resource
@@ -60,6 +60,8 @@ Moment holds a research project's shared context: the handoff (next step, what w
 
 - **Answer a question or read a known page.** Resolve the project, then read the page (`read_page` / `moment page-read <slug>`) or search (`search_context` / `moment find "<question>"`). Skip the full brief, and skip the close-out: a read-only request ends with its answer.
 - **Orient before substantive work.** Start short with `moment orient` (piped, it prints the short brief) or `orient(projectId, view:"spinup")`: about 4 KB with the next step, summary, and what changed. Then read the pages it names. Ask for everything (`moment orient --complete` / `view:"brief"`) only when you need the whole picture: on busy projects it runs past 40 KB, and some harnesses show only the start of a result that large. Say what you are about to do with `--for "<task>"` (MCP: `for`) and what is on record about it, dead ends first, leads the answer. Declare your model once with `export MOMENT_MODEL=<your model id>`; sub-agents on another model declare their own.
+- **A campaign.** Given its name or slug: `orient(campaign)` / `moment orient --campaign NAME`, then `list_open_work(campaign)` / `moment work --campaign NAME`. Orienting on a project already shows each campaign it is in, with that campaign's rules: follow them. To offer a result to a campaign, add `countsToward` / `--counts-toward SLUG` to the write; someone who runs the campaign decides.
+- **Start a campaign.** An agent only drafts one: `moment campaign draft --title … --question … --rule …` (or `--goal …`) prints a link to the filled-in form. Give the link to the person; opening and creating it is their act.
 - **Attach a repository.** Follow [attach a repository](reference.md#attach-a-repository). This changes local routing only.
 - **Create a project.** Use `bootstrap_project`, which reuses a same-title project instead of duplicating it; see [cold start](reference.md#cold-start). Reading context does not authorize creating a project.
 - **Enrich.** Add or update a page (`upsert_page` / `moment page`) or attach an artifact (`add_resource` / `moment project add-resource`).
@@ -84,7 +86,7 @@ Moment holds a research project's shared context: the handoff (next step, what w
 
 ## Event entry
 
-- **Read** where a team's entry stands with `get_submission_status(campaignSlug, projectId)` / `moment campaign submission status`: it prints what the entry still needs in the editor's own sentences, whether saved changes are waiting to go live, and the window. `get_campaign_context(campaign)` gives the event's window, what an entry needs, and the judging criteria.
+- **Read** where a team's entry stands with `get_submission_status(campaignSlug, projectId)` / `moment campaign submission status`: it prints what the entry still needs in the editor's own sentences, whether saved changes are waiting to go live, and the window. `orient(campaign)` gives the event's window, what an entry needs, and the judging criteria.
 - **Filing, withdrawing, and team changes are the person's own act**, through the CLI signed in as them (`moment auth login`): `moment campaign mine`, `moment campaign status`, `moment campaign submission edit|check|submit|update|withdraw`, and `moment team list|create|join|invite-link|rename|leave`. Help them write the entry; do not file it for them. An event entry's title is its team's name, so the team lead renames it with `moment team rename`.
 
 ## Authorization

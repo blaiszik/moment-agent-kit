@@ -42,6 +42,52 @@ def _resolve_optional_project(explicit: Optional[str]) -> Optional[int]:
     return cli._project_arg(str(raw))
 
 
+def render_open_work(result: dict) -> None:
+    """Open work in words: what it is, its campaign, and whether this agent may take it."""
+    if result.get("matches"):
+        _print(result.get("brief") or "That name fits several campaigns. Use one slug.")
+        return
+    items = result.get("items") or []
+    campaign = result.get("campaign") or {}
+    note = result.get("note")
+    if not items:
+        _print(f"No open tasks in {campaign['title']} match." if campaign.get("title") else "No live public open work matches those filters right now.")
+        return
+    total = result.get("total") or len(items)
+    if campaign.get("title"):
+        _print(f"Open tasks in {campaign['title']} ({len(items)}{f' of {total}' if total > len(items) else ''}):")
+    else:
+        _print(f"Open lab work ({len(items)}):")
+    for item in items:
+        kind_label = str(item.get("kind") or "work").upper()
+        if item.get("taskId"):
+            kind_label += f" #{item['taskId']}"
+        title = str(item.get("title") or "(untitled)")
+        details: list[str] = []
+        if item.get("teamName"):
+            details.append(f"team: {item['teamName']}")
+        if item.get("projectTitle"):
+            number = f" (#{item['projectId']})" if item.get("projectId") else ""
+            details.append(f"project: {item['projectTitle']}{number}")
+        of = item.get("campaign") or {}
+        if of.get("title") and not campaign.get("title"):
+            details.append(f"campaign: {of['title']} ({of.get('slug')})")
+        for key in ("domain", "checkPublicId", "href"):
+            if item.get(key):
+                details.append(str(item[key]))
+        suffix = f" — {' · '.join(details)}" if details else ""
+        _print(f"  [{kind_label}] {title}{suffix}")
+        summary = (item.get("summary") or "").strip()
+        if summary and summary != title:
+            _print(f"    {summary}")
+        if item.get("mayTake"):
+            _print(f"    You may take it: moment task claim {item.get('taskId')}")
+        elif item.get("why"):
+            _print(f"    You may not take it: {item['why']}")
+    if note and not campaign.get("title"):
+        _print(note)
+
+
 @scout_app.command("work")
 def scout_work(
     skill: Optional[str] = typer.Option(None, "--skill", help="Filter by skill token (e.g. python, cryo-em)."),
@@ -50,7 +96,7 @@ def scout_work(
     q: Optional[str] = typer.Option(None, "--q", help="Keyword filter across titles, summaries, and tags."),
     limit: Optional[int] = typer.Option(None, "--limit", min=1, max=50, help="Max items to return (default 20)."),
 ) -> None:
-    """List live public opportunities: asks, open roles, tasks, and checks."""
+    """List live public opportunities: asks, open roles, tasks, and checks. One campaign's tasks: moment work --campaign NAME."""
     cli = _cli()
     try:
         client = cli._get_client()
@@ -58,31 +104,7 @@ def scout_work(
         if _is_json():
             print_json(result)
             return
-        items = result.get("items") or []
-        if not items:
-            _print("No live public open work matches those filters right now.")
-            return
-        _print(f"Open lab work ({len(items)}):")
-        for item in items:
-            kind_label = str(item.get("kind") or "work").upper()
-            title = str(item.get("title") or "(untitled)")
-            details: list[str] = []
-            if item.get("teamName"):
-                details.append(f"team: {item['teamName']}")
-            if item.get("projectTitle"):
-                details.append(f"project: {item['projectTitle']}")
-            if item.get("domain"):
-                details.append(str(item["domain"]))
-            if item.get("checkPublicId"):
-                details.append(str(item["checkPublicId"]))
-            if item.get("href"):
-                details.append(str(item["href"]))
-            suffix = f" — {' · '.join(details)}" if details else ""
-            _print(f"  [{kind_label}] {title}{suffix}")
-            summary = (item.get("summary") or "").strip()
-            if summary and summary != title:
-                _print(f"    {summary}")
-        _print("Read-only scouting — humans join teams, post asks, and enroll.")
+        render_open_work(result)
     except Exception as exc:
         cli._handle_error(exc)
 

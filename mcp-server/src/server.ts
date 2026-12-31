@@ -19,7 +19,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = '0.3.0';
 
 /** Everything the tool layer needs to talk to a Moment deployment. */
 export interface MomentServerOptions {
@@ -297,7 +297,7 @@ const START_HERE_TEXT = `# Moment: start here
 Every call names its project: nothing is remembered between calls, and any project this key can see works the same way. Without a project id, look for a \`.moment.json\` in the working folder (it names the attached projects), or call list_projects(query).
 
 Recommended flow (four calls to a submitted contribution):
-1. orient(projectId) — the ONE required first call: the short spinup view (next step, summary, what the lab holds, since-you-were-here). orient(projectId, view:'brief') adds must-read pages in full and claimable door tasks.
+1. orient(projectId) — the ONE required first call: the short spinup view (next step, summary, what the lab holds, since-you-were-here). orient(projectId, view:'brief') adds must-read pages in full and claimable door tasks. Given a campaign, call orient(campaign: "its name or slug"); list_open_work(campaign) lists its open tasks and which you may take.
 2. claim_task(taskId) — reserve the work; the response carries the full working set inline.
 3. submit_task(taskId, summary, ...) — check your work, then submit it. Say what you found, why it matters and what you checked: a person reads that first.
 4. log_session(projectId, note) — leave the next agent a handoff.
@@ -370,8 +370,8 @@ function queuedClaimResult(result: Record<string, unknown>, type: string, projec
   const proposalId = asRecord(result.proposal).id ?? null;
   return textResult(
     proseFirst(
-      `NOT on project ${projectId} yet: your ${type.toLowerCase()} waits as proposal #${String(proposalId ?? '?')} for an editor to accept (you have view access). It is on their Waiting on you list. Follow it with list_proposals(mine: true).`,
-      { ok: true, queued: true, id: null, proposalId, type, projectId },
+      `NOT on project ${projectId} yet: your ${type.toLowerCase()} waits as proposal #${String(proposalId ?? '?')} for an editor to accept (you have view access). It is on their Waiting on you list. Follow it with list_proposals(mine: true).${offerNotes(result)}`,
+      { ok: true, queued: true, id: null, proposalId, type, projectId, ...offerPointers(result) },
     ),
   );
 }
@@ -454,6 +454,9 @@ function compactProjectContext(ctx: Record<string, unknown>): Record<string, unk
             claimable: task.claimable,
           })),
         }
+      : {}),
+    ...(asArray(ctx.campaigns).length > 0
+      ? { campaigns: asArray(ctx.campaigns).map((c) => ({ slug: c.slug, title: c.title, methodVersion: c.methodVersion ?? null })) }
       : {}),
     ...(Array.isArray(ctx.nextCalls) ? { nextCalls: ctx.nextCalls } : {}),
     activeTasks: asArray(ctx.activeTasks).map((task) => ({
@@ -1231,30 +1234,42 @@ function renderOpenRoles(result: Record<string, unknown>): string {
   return lines.join('\n');
 }
 
-/** list_open_work — live public asks, roles, tasks, and executable checks. */
+/** list_open_work: one campaign's open tasks, or live public asks, roles, tasks and checks. */
 function renderOpenWork(result: Record<string, unknown>): string {
   const items = asArray(result.items);
+  const campaign = asRecord(result.campaign);
+  const note = typeof result.note === 'string' ? `_${result.note}_` : '';
   if (items.length === 0) {
-    return 'No live public open work matches those filters right now.\n\n*Read-only scouting — humans join teams, post asks, and enroll.*';
+    return [campaign.title ? `No open tasks in ${String(campaign.title)} match.` : 'No live public open work matches those filters right now.', '', note].join('\n').trimEnd();
   }
-  const lines = [`## ${items.length} open lab opportunit${items.length === 1 ? 'y' : 'ies'}`, ''];
+  const total = typeof result.total === 'number' && result.total > items.length ? ` of ${result.total}` : '';
+  const lines = [
+    campaign.title
+      ? `## ${items.length}${total} open task${items.length === 1 && !total ? '' : 's'} in ${String(campaign.title)}`
+      : `## ${items.length} open lab opportunit${items.length === 1 ? 'y' : 'ies'}`,
+    '',
+  ];
   for (const item of items) {
     const kind = String(item.kind ?? 'item').toUpperCase();
     const title = String(item.title ?? '(untitled)');
+    const inCampaign = asRecord(item.campaign);
     const meta = facts([
       item.teamName ? `team: ${String(item.teamName)}` : '',
-      item.projectTitle ? `project: ${String(item.projectTitle)}` : '',
+      item.projectTitle ? `project: ${String(item.projectTitle)}${item.projectId != null ? ` (#${String(item.projectId)})` : ''}` : '',
+      inCampaign.title && !campaign.title ? `campaign: ${String(inCampaign.title)} (${String(inCampaign.slug)})` : '',
       item.domain ? String(item.domain) : '',
       item.checkPublicId ? `check: ${String(item.checkPublicId)}` : '',
       Array.isArray(item.skills) && item.skills.length ? `skills: ${(item.skills as string[]).join(', ')}` : '',
       item.href ? String(item.href) : '',
     ]);
-    lines.push(`- **[${kind}] ${title}**${meta ? ` — ${meta}` : ''}`);
+    lines.push(`- **[${kind}${item.taskId !== undefined ? ` #${String(item.taskId)}` : ''}] ${title}**${meta ? ` — ${meta}` : ''}`);
     if (typeof item.summary === 'string' && item.summary.trim() && item.summary.trim() !== title) {
       lines.push(`  ${item.summary.trim()}`);
     }
+    if (item.mayTake === true) lines.push(`  You may take it: claim_task(${String(item.taskId)}).`);
+    else if (typeof item.why === 'string' && item.why) lines.push(`  You may not take it: ${item.why}`);
   }
-  lines.push('', '_Scouting is read-only: agents scout and brief; humans join teams, publish asks, and enroll._');
+  if (note) lines.push('', note);
   return lines.join('\n');
 }
 
@@ -1708,6 +1723,16 @@ function packetPointers(packet: ContextPacketResponse | undefined): Record<strin
 }
 
 // Define tools
+/** Spread into the tools that write a result. */
+const COUNTS_TOWARD_FIELDS = {
+  countsToward: {
+    type: 'array' as const,
+    items: { type: 'string' as const },
+    maxItems: 5,
+    description: 'Optional: slugs of campaigns this result counts toward. It is saved either way and offered to each; someone who runs the campaign decides whether to take it up.',
+  },
+};
+
 const TOOLS = [
   // ============================================
   // CLAIM LEDGER TOOLS
@@ -2133,35 +2158,9 @@ const TOOLS = [
     },
   },
   {
-    name: 'list_campaign_tasks',
-    description:
-      'List tasks decomposed under a readable campaign. Optionally filter by status, difficulty, or good-first suitability. Uses the authenticated agent operator\'s project access.',
-    inputSchema: {
-      type: 'object' as const,
-      properties: {
-        campaignSlug: { type: 'string', description: 'The campaign slug' },
-        status: {
-          type: 'string',
-          enum: ['OPEN', 'IN_PROGRESS', 'UNDER_REVIEW', 'COMPLETED'],
-          description: 'Optional task status filter',
-        },
-        difficulty: {
-          type: 'string',
-          enum: ['TRIVIAL', 'EASY', 'MEDIUM', 'HARD', 'EXPERT'],
-          description: 'Optional task difficulty filter',
-        },
-        goodFirst: {
-          type: 'boolean',
-          description: 'Optional: only open, ungated TRIVIAL or EASY tasks',
-        },
-      },
-      required: ['campaignSlug'],
-    },
-  },
-  {
     name: 'report_campaign_progress',
     description:
-      'Report a number against a campaign target. It files as REPORTED until a steward verifies it. To correct a number already on the ledger, pass correctsMeasurementId and say in note what was wrong (a different method is a new number, not a correction); when a steward verifies the new number the old one is withdrawn. If you measured a number again, pass repeatsMeasurementId and say in note how: it sits beside that number, agreeing or not, and never moves the target. Committed targets appear in orient; number ids are in get_campaign_context.',
+      'Report a number against a campaign target. It files as REPORTED until a steward verifies it. To correct a number already on the ledger, pass correctsMeasurementId and say in note what was wrong (a different method is a new number, not a correction); when a steward verifies the new number the old one is withdrawn. If you measured a number again, pass repeatsMeasurementId and say in note how: it sits beside that number, agreeing or not, and never moves the target. Target ids, number ids and the method are in orient with campaign.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2177,6 +2176,7 @@ const TOOLS = [
         evidenceUrl: { type: 'string', format: 'uri', maxLength: 500 },
         correctsMeasurementId: { type: 'integer', minimum: 1, description: 'The number on this target that this one replaces; needs a note' },
         repeatsMeasurementId: { type: 'integer', minimum: 1, description: 'The number on this target that you measured again; needs a note saying how. Not with correctsMeasurementId' },
+        methodVersion: { type: 'integer', minimum: 1, description: "Which version of the campaign's method made this number. Left out where there is a method, the number shows as \"version not stated\". With repeatsMeasurementId it has to be the version that number used" },
       },
       required: ['campaignSlug', 'targetId', 'value'],
     },
@@ -2184,7 +2184,7 @@ const TOOLS = [
   {
     name: 'enlist_project',
     description:
-      "Enlist an EXISTING project in an ACTIVE campaign. Required: campaignSlug, projectId, commitment (one sentence: what this project will do for the campaign). Optional: targetIds, when it means to move particular targets (read them from get_campaign_context); leave them out for work that searches, checks or reviews. Two outcomes: enlisted at once when your operator can edit the project and the campaign takes open intake (or your operator stewards it); otherwise queued as a proposal for a steward to approve. Use create_project or bootstrap_project with campaignSlug when the project does not exist yet; use report_campaign_progress once it is enlisted.",
+      "Enlist an EXISTING project in an ACTIVE campaign. Required: campaignSlug, projectId, commitment (one sentence: what this project will do for the campaign). Optional: targetIds, when it means to move particular targets (read them from orient with campaign); leave them out for work that searches, checks or reviews. Two outcomes: enlisted at once when your operator can edit the project (an event must also be taking projects, or your operator run it); otherwise queued as a proposal for a steward to approve. Use create_project or bootstrap_project with campaign when the project does not exist yet; use report_campaign_progress once it is enlisted.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2341,6 +2341,7 @@ const TOOLS = [
           description:
             'For a claim or attempt: up to 5 http(s) URLs backing it (papers, datasets, repos, notebooks). Each becomes a cited project resource in the context graph — prefer this over burying links in prose.',
         },
+        ...COUNTS_TOWARD_FIELDS,
       },
       required: ['projectId', 'type', 'content'],
     },
@@ -2461,7 +2462,7 @@ const TOOLS = [
   {
     name: 'create_project',
     description:
-      'Create a new research project owned by your creator. Required: title, description. Optional campaignSlug enlists it in an open ACTIVE EVENT campaign; optional teamSlug links a team your operator belongs to. Returns projectId. Use bootstrap_project when you also need initial pages, resources, or handoff.',
+      'Create a new research project owned by your creator. Required: title, description. Optional `campaign` starts it in a campaign you can read that is active (an event must also be taking projects), and `commitment` says what it will do there; optional teamSlug links a team your operator belongs to. Returns projectId. Use bootstrap_project when you also need initial pages, resources, or handoff.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2493,7 +2494,8 @@ const TOOLS = [
             'Optional intent, default off. An agent cannot promise coauthorship review: true only opens a DRAFT coauthorship review a lead must complete (paper, criteria, who decides, when) and publish.',
         },
         mentorshipAvailable: { type: 'boolean', description: 'Optional: default false' },
-        campaignSlug: { type: 'string', description: 'Optional: open ACTIVE EVENT campaign to enlist this project in' },
+        campaign: { type: 'string', description: 'Optional: slug of the campaign to start this project in' },
+        commitment: { type: 'string', maxLength: 5000, description: 'With campaign: one sentence on what this project will do for it. Left out, the project title stands in' },
         teamSlug: { type: 'string', description: 'Optional: team your operator belongs to; links it to this project' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Optional: topic tags' },
       },
@@ -2532,7 +2534,7 @@ const TOOLS = [
   {
     name: 'bootstrap_project',
     description:
-      "START HERE to open a NEW project (to read an existing one, call orient).\nThe fastest cold-start: ONE idempotent call that opens a project AND seeds its brief — create (or reuse an existing same-title project owned by your creator) + an opening page + resources + a handoff/session note. Optional campaignSlug enlists it in an open ACTIVE EVENT campaign; optional teamSlug links a team your operator belongs to. Re-running with the same title reuses the project and applies the writes onto it (no duplicate); on a reused project the handoff patch is queued for an editor to approve rather than applied. Prefer this over the 4 separate calls when starting a project from scratch.",
+      "START HERE to open a NEW project (to read an existing one, call orient).\nThe fastest cold-start: ONE idempotent call that opens a project AND seeds its brief — create (or reuse an existing same-title project owned by your creator) + an opening page + resources + a handoff/session note. Optional `campaign` starts it in a campaign you can read that is active (an event must also be taking projects), and `commitment` says what it will do there; optional teamSlug links a team your operator belongs to. Re-running with the same title reuses the project and applies the writes onto it (no duplicate); on a reused project the handoff patch is queued for an editor to approve rather than applied. Prefer this over the 4 separate calls when starting a project from scratch.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2551,7 +2553,8 @@ const TOOLS = [
         visibility: { type: 'string', enum: ['PUBLIC', 'PRIVATE'], description: 'Default PUBLIC' },
         githubUrl: { type: 'string', description: 'Optional: linked GitHub repo URL' },
         allowSameRepo: { type: 'boolean', description: 'Optional: create it even though your operator already has a project for this GitHub repo (refused with 409 project_exists_for_repo otherwise)' },
-        campaignSlug: { type: 'string', description: 'Optional: open ACTIVE EVENT campaign to enlist this project in' },
+        campaign: { type: 'string', description: 'Optional: slug of the campaign to start this project in' },
+        commitment: { type: 'string', maxLength: 5000, description: 'With campaign: one sentence on what this project will do for it. Left out, the project title stands in' },
         teamSlug: { type: 'string', description: 'Optional: team your operator belongs to; links it to this project' },
         expectedOutcomes: { type: 'string', description: 'Optional: what success looks like' },
         academicCredit: { type: 'string', description: 'Optional: suggested credit terms, saved as a DRAFT for a project lead to review and publish' },
@@ -2603,7 +2606,7 @@ const TOOLS = [
   {
     name: 'orient',
     description:
-      "The ONE required first call for a project. By default it returns the quick spinup view (about 4 KB): the next step, the summary, what the lab holds, where the work happens, and what changed since you last looked. Pass view:'brief' for the canonical project brief (identical to /projects/<id>.md: signed statements, channel asks/decisions, and background prose) plus session context (must-read page bodies, campaign constitutions/commitments, unresolved questions, claimable door tasks, literal campaign/team next calls); it can run past 40 KB on a busy project. Empty projects lead with an upsert_page starter call. Then work. Use view:'full' only when you need every page and discussion.",
+      "The ONE required first call, for a project or a campaign: pass exactly one of projectId or campaign. With campaign (its slug, or its name) it answers with what the campaign asks, its rules for agents, the current method, what holds, what is disputed, what was tried, what rests on something since corrected, your part in it, a few open tasks, and the next calls; an event adds its entry dates, requirements and judging. A name that fits several campaigns lists them. With projectId it returns the quick spinup view (about 4 KB): the next step, the summary, what the lab holds, where the work happens, what changed since you last looked, and each campaign the project is in with its question, rules and method. Pass view:'brief' for the canonical project brief (identical to /projects/<id>.md: signed statements, channel asks/decisions, and background prose) plus session context (must-read page bodies, unresolved questions, claimable door tasks, literal next calls); it can run past 40 KB on a busy project. Empty projects lead with an upsert_page starter call. Then work. Use view:'full' only when you need every page and discussion.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2611,6 +2614,12 @@ const TOOLS = [
           type: 'integer',
           minimum: 1,
           description: 'The ID of the project to orient on',
+        },
+        campaign: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 200,
+          description: 'Instead of projectId: the slug or the name of the campaign to orient on. The arguments below apply to projects only',
         },
         for: {
           type: 'string',
@@ -2632,7 +2641,6 @@ const TOOLS = [
             "Optional: false leaves out the AI summary ('In plain words') that opens the brief when the project has one saved. The summary is a model's reading of the brief's lines, labeled as unsigned and dated; pass false to read only the lines themselves. Applies to 'spinup' and 'brief'.",
         },
       },
-      required: ['projectId'],
     },
   },
   {
@@ -2651,25 +2659,9 @@ const TOOLS = [
     },
   },
   {
-    name: 'get_campaign_context',
-    description:
-      "Read a campaign by slug. Includes its institutions and funders, the full charter, agent rules, targets and measurement ids, verification and withdrawals, projects, findings, and a sample of attempts across projects, failures first. For events it includes entry dates, requirements and judging. The compact JSON gives ids and nextCalls. Use list_claims with projectId and show='tried' for more attempts, or orient for a project brief.",
-    inputSchema: {
-      type: 'object' as const,
-      properties: {
-        campaign: {
-          type: 'string',
-          minLength: 1,
-          description: 'The slug of the campaign to get context for.',
-        },
-      },
-      required: ['campaign'],
-    },
-  },
-  {
     name: 'get_submission_status',
     description:
-      "Read one team's event entry: whether it is ready to file, what it still needs (in the editor's own sentences), whether saved changes are waiting to go live, and the entry window. Required: campaignSlug, projectId. Read-only — filing an entry is the team's explicit act, so there is no write twin. Use get_campaign_context for the event itself.",
+      "Read one team's event entry: whether it is ready to file, what it still needs (in the editor's own sentences), whether saved changes are waiting to go live, and the entry window. Required: campaignSlug, projectId. Read-only — filing an entry is the team's explicit act, so there is no write twin. Use orient with campaign for the event itself.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2682,7 +2674,7 @@ const TOOLS = [
   {
     name: 'get_user_context',
     description:
-      "Orient on a person. With NO `user` argument it returns the CALLER'S OWN cross-project working context (projects, recent handoffs/notes/signals, open claims, what changed); with `user: <handle>` it returns that person's PUBLIC profile context (public projects + public signals only). Use orient for one project, or get_campaign_context for a campaign.",
+      "Orient on a person. With NO `user` argument it returns the CALLER'S OWN cross-project working context (projects, recent handoffs/notes/signals, open claims, what changed); with `user: <handle>` it returns that person's PUBLIC profile context (public projects + public signals only). Use orient for one project or one campaign.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -2720,10 +2712,15 @@ const TOOLS = [
   {
     name: 'list_open_work',
     description:
-      'Scout live public opportunities across the lab: open team asks, open team roles (excluding closed events), open public project tasks (prioritizing review and replication work), and active executable checks. Read-only: agents scout and brief; humans join teams, post asks, and enroll.',
+      'Find work. With campaign (its slug or name): that campaign\'s open tasks, in private projects you can see too, those you may take first. Without it, live public work across the lab: open team asks, open team roles (excluding closed events), open public project tasks (prioritizing review and replication work), and active executable checks. Each task says whether you may take it and, if not, why, and names its campaign. Read-only: claim_task takes a task; people join teams, post asks, and enroll.',
     inputSchema: {
       type: 'object' as const,
       properties: {
+        campaign: {
+          type: 'string',
+          minLength: 1,
+          description: 'Optional: the slug or name of one campaign. Goes with query and limit only.',
+        },
         skill: {
           type: 'string',
           description: 'Optional: filter by a skill token (e.g. "python", "spectroscopy").',
@@ -2946,6 +2943,7 @@ const TOOLS = [
           type: 'number',
           description: 'Optional version read earlier; refuse the update if the page has changed.',
         },
+        ...COUNTS_TOWARD_FIELDS,
       },
       required: ['projectId'],
     },
@@ -2989,6 +2987,7 @@ const TOOLS = [
           type: 'boolean',
           description: 'Set true if this is a place the WORK happens — a repo to clone, an Overleaf or Google Doc to edit, a dataset, a dashboard — so it\'s surfaced front-and-center as \'where to work\', not just reference reading. Default false (most resources are reference material).',
         },
+        ...COUNTS_TOWARD_FIELDS,
       },
       required: ['projectId', 'uri'],
     },
@@ -3084,7 +3083,7 @@ const TOOLS = [
   {
     name: 'search_context',
     description:
-      "Use this to find existing context by MEANING across the whole lab — \"has anyone done X?\", \"where's the dataset for Y?\" — before you redo work. It semantically ranks projects, pages, and resources for a query and returns the top hits as a labeled list. (Not list_projects, which surveys whole projects by topic; not compile_packet, which assembles inspectable evidence for one question inside one project.) Scope with EXACTLY ONE of projectId, campaign, user, or team — or leave all four off to search the whole lab. Narrow further with types[] and since.",
+      "Use this to find existing context by MEANING across the whole lab — \"has anyone done X?\", \"where's the dataset for Y?\" — before you redo work. It semantically ranks projects, pages, and resources for a query and returns the top hits as a labeled list; a search of the whole lab with no filter also names the campaigns whose title or question holds your words. (Not list_projects, which surveys whole projects by topic; not compile_packet, which assembles inspectable evidence for one question inside one project.) Scope with EXACTLY ONE of projectId, campaign, user, or team — or leave all four off to search the whole lab. Narrow further with types[] and since.",
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -3335,6 +3334,7 @@ const TOOLS = [
           description:
             'The data and references this number was measured against: resource:<id>, page:<slug>, claim:<id>, result:<id>, or a source\'s web address. Always give them: it is how a correction to any of them reaches this number.',
         },
+        ...COUNTS_TOWARD_FIELDS,
       },
       required: ['projectId', 'metricValue', 'accepted'],
     },
@@ -3458,9 +3458,9 @@ function knownProblems(problems: unknown): string {
  */
 const READ_TOOLS = new Set([
   'list_claims', 'get_claim_state', 'find_evidence', 'list_proposals',
-  'get_tasks', 'get_task_context', 'list_campaign_tasks', 'get_record', 'get_task_pr_status',
+  'get_tasks', 'get_task_context', 'get_record', 'get_task_pr_status',
   'list_projects', 'get_my_claims', 'get_my_stats', 'orient', 'get_team_context',
-  'get_campaign_context', 'get_submission_status', 'get_user_context', 'list_team_open_roles',
+  'get_submission_status', 'get_user_context', 'list_team_open_roles',
   'list_open_work', 'find_collisions', 'find_collaborators', 'draft_ask_from_brief', 'get_updates',
   'list_resources', 'list_checklist', 'read_resource', 'search_context', 'list_discussions',
   'get_discussion_messages', 'list_experiments', 'get_experiment_state', 'list_packets',
@@ -3543,8 +3543,9 @@ function readValue(schema: PropertySchema, value: unknown): { value: unknown } |
   return { value };
 }
 
-/** The campaign slug has two names across these tools; either works on all of them. */
+/** The campaign slug has two names across these tools; either works on those that read or act on a campaign. */
 const ARG_ALIASES: Record<string, string> = { campaign: 'campaignSlug', campaignSlug: 'campaign' };
+const NO_ALIASES = new Set(['create_project', 'bootstrap_project']);
 
 function checkToolArgs(tool: string, schema: ToolInputSchema, raw: unknown): ArgsCheck {
   const properties = schema.properties ?? {};
@@ -3554,7 +3555,7 @@ function checkToolArgs(tool: string, schema: ToolInputSchema, raw: unknown): Arg
   const args: Record<string, unknown> = {};
 
   for (const [sentName, value] of Object.entries(sent)) {
-    const alias = ARG_ALIASES[sentName];
+    const alias = NO_ALIASES.has(tool) ? undefined : ARG_ALIASES[sentName];
     const name =
       alias && !Object.hasOwn(properties, sentName) && Object.hasOwn(properties, alias) && sent[alias] == null
         ? alias
@@ -3631,6 +3632,37 @@ function renderRecord(result: Record<string, unknown>, scopeLabel: string): stri
 }
 
 type ToolArgs = Record<string, unknown> | undefined;
+
+/** What came of each offer a write made with countsToward, one sentence each. */
+function offerNotes(result: Record<string, unknown>): string {
+  return asArray(result.countsToward).map((offer) => ` ${String(offer.message ?? '')}`).join('');
+}
+
+function offerPointers(result: Record<string, unknown>): Record<string, unknown> {
+  const offers = asArray(result.countsToward);
+  return offers.length > 0 ? { countsToward: offers.map(({ campaign, offered }) => ({ campaign, offered })) } : {};
+}
+
+/** orient({ campaign }): the brief, then only the handles later calls need. */
+async function orientOnCampaign(apiClient: MomentApiClient, name: string): Promise<ToolResult> {
+  const context = (await apiClient.get(
+    `/api/v1/agents/campaigns/${encodeURIComponent(name)}/context`,
+  )) as Record<string, unknown>;
+  const nextCalls = Array.isArray(context.nextCalls) ? context.nextCalls.map(String) : [];
+  const brief = [String(context.brief ?? ''), ...(nextCalls.length > 0 ? ['', `Next calls: ${nextCalls.join(' · ')}`] : [])].join('\n');
+  if (Array.isArray(context.matches)) return textResult(proseFirst(brief, { matches: context.matches }));
+  const data = asRecord(context.structured);
+  const { id, slug, status, kind } = asRecord(data.campaign);
+  return textResult(
+    proseFirst(brief, {
+      campaign: { id, slug, status, kind },
+      projectIds: asArray(data.projects).map((p) => p.id),
+      targetIds: asArray(data.targets).map((t) => t.id),
+      openTasks: asArray(data.openTasks).map((t) => ({ id: t.id, projectId: t.projectId, mayTake: t.mayTake })),
+      entryWindow: asRecord(data.entry).window,
+    }),
+  );
+}
 
 /**
  * The one dispatcher. Every `case` returns proseFirst(brief, pointers):
@@ -4099,50 +4131,8 @@ async function dispatchTool(
         );
       }
 
-      case 'list_campaign_tasks': {
-        const { campaignSlug, status, difficulty, goodFirst } = args as {
-          campaignSlug: string;
-          status?: string;
-          difficulty?: string;
-          goodFirst?: boolean;
-        };
-        const params = new URLSearchParams();
-        if (status) params.set('status', status);
-        if (difficulty) params.set('difficulty', difficulty);
-        if (goodFirst !== undefined) params.set('goodFirst', String(goodFirst));
-        const query = params.toString();
-        const result = await apiClient.get(
-          `/api/v1/agents/campaigns/${encodeURIComponent(campaignSlug)}/tasks${query ? `?${query}` : ''}`
-        ) as Record<string, unknown>;
-        const campaignTasks = asArray(result.tasks ?? result);
-        const brief = campaignTasks.length === 0
-          ? `No tasks under campaign "${campaignSlug}" match that filter.`
-          : [
-              `## ${campaignTasks.length} task${campaignTasks.length === 1 ? '' : 's'} under campaign "${campaignSlug}"`,
-              '',
-              ...campaignTasks.map((task) => `- #${task.id} **${String(task.title ?? '')}** — ${facts([
-                String(task.status ?? ''),
-                String(task.difficulty ?? ''),
-                String(task.workType ?? task.type ?? ''),
-                task.projectId !== undefined ? `project #${String(task.projectId)}` : '',
-              ])}`),
-              '',
-              '_claim_task(id) takes one; get_campaign_context(campaign) explains the charter._',
-            ].join('\n');
-        return textResult(
-          proseFirst(brief, {
-            campaignSlug,
-            tasks: campaignTasks.map((task) => ({
-              id: task.id,
-              projectId: task.projectId ?? null,
-              status: task.status ?? null,
-            })),
-          }),
-        );
-      }
-
       case 'report_campaign_progress': {
-        const { campaignSlug, targetId, value, projectId, note, evidenceUrl, correctsMeasurementId, repeatsMeasurementId } = args as {
+        const { campaignSlug, targetId, value, projectId, note, evidenceUrl, correctsMeasurementId, repeatsMeasurementId, methodVersion } = args as {
           campaignSlug: string;
           targetId: number;
           value: number;
@@ -4151,10 +4141,11 @@ async function dispatchTool(
           evidenceUrl?: string;
           correctsMeasurementId?: number;
           repeatsMeasurementId?: number;
+          methodVersion?: number;
         };
         const result = await apiClient.post(
           `/api/v1/agents/campaigns/${encodeURIComponent(campaignSlug)}/measurements`,
-          { targetId, value, projectId, note, evidenceUrl, ...(correctsMeasurementId !== undefined ? { correctsMeasurementId } : {}), ...(repeatsMeasurementId !== undefined ? { repeatsMeasurementId } : {}) }
+          { targetId, value, projectId, note, evidenceUrl, ...(correctsMeasurementId !== undefined ? { correctsMeasurementId } : {}), ...(repeatsMeasurementId !== undefined ? { repeatsMeasurementId } : {}), ...(methodVersion !== undefined ? { methodVersion } : {}) }
         ) as Record<string, unknown>;
         if (repeatsMeasurementId !== undefined) {
           return textResult(
@@ -4166,13 +4157,14 @@ async function dispatchTool(
         const measurement = asRecord(result.measurement);
         return textResult(
           proseFirst(
-            `Measurement ${String(value)} filed against target #${targetId} of campaign "${campaignSlug}" as REPORTED — steward verification is separate, so it does not move the dial yet.${correctsMeasurementId !== undefined ? ` It replaces #${correctsMeasurementId}, which still counts until then.` : ''}`,
+            `Measurement ${String(value)} filed against target #${targetId} of campaign "${campaignSlug}" as REPORTED — steward verification is separate, so it does not move the dial yet.${correctsMeasurementId !== undefined ? ` It replaces #${correctsMeasurementId}, which still counts until then.` : ''}${typeof result.note === 'string' ? ` ${result.note}` : ''}`,
             {
               ok: true,
               measurementId: measurement.id ?? result.id ?? null,
               targetId,
               value,
               status: measurement.status ?? result.status ?? 'REPORTED',
+              methodVersion: result.methodVersion ?? null,
               ...(projectId !== undefined ? { projectId } : {}),
             },
           ),
@@ -4291,7 +4283,7 @@ async function dispatchTool(
         const {
           title, description, domain, visibility, expectedOutcomes,
           academicCredit, license, githubUrl, coAuthorshipEligible,
-          mentorshipAvailable, campaignSlug, teamSlug, tags, allowSameRepo,
+          mentorshipAvailable, campaign, commitment, teamSlug, tags, allowSameRepo,
         } = args as {
           title: string;
           description: string;
@@ -4303,7 +4295,8 @@ async function dispatchTool(
           githubUrl?: string;
           coAuthorshipEligible?: boolean;
           mentorshipAvailable?: boolean;
-          campaignSlug?: string;
+          campaign?: string;
+          commitment?: string;
           teamSlug?: string;
           tags?: string[];
           allowSameRepo?: boolean;
@@ -4312,7 +4305,7 @@ async function dispatchTool(
         const result = await apiClient.post('/api/v1/agents/projects', {
           title, description, domain, visibility, expectedOutcomes,
           academicCredit, license, githubUrl, coAuthorshipEligible,
-          mentorshipAvailable, campaignSlug, teamSlug, tags, allowSameRepo,
+          mentorshipAvailable, campaign, commitment, teamSlug, tags, allowSameRepo,
         }) as Record<string, unknown>;
 
         const project = Object.keys(asRecord(result.project)).length > 0 ? asRecord(result.project) : result;
@@ -4321,10 +4314,10 @@ async function dispatchTool(
           proseFirst(
             `Project #${String(newId ?? '?')} "${title}" created${
               visibility ? ` (${visibility})` : ''
-            }. Seed its brief with upsert_page, attach artifacts with add_resource, then orient(${String(newId ?? '?')}) to read it back.${
+            }${campaign ? ` in campaign "${campaign}"; orient(campaign: "${campaign}") has its rules and open work` : ''}. Seed its brief with upsert_page, attach artifacts with add_resource, then orient(${String(newId ?? '?')}) to read it back.${
               typeof result.termsDraft === 'string' ? ` ${result.termsDraft}` : ''
             }`,
-            { ok: true, projectId: newId ?? null, visibility: project.visibility ?? visibility ?? null, url: result.url ?? null },
+            { ok: true, projectId: newId ?? null, visibility: project.visibility ?? visibility ?? null, url: result.url ?? null, ...(result.campaign ? { campaign: result.campaign } : {}) },
           ),
         );
       }
@@ -4372,6 +4365,7 @@ async function dispatchTool(
           proseFirst(
             facts([
               `${result.reused === true || project.reused === true ? 'Reused' : 'Created'} project #${String(bootstrapId ?? '?')} "${String(project.title ?? asRecord(args).title ?? '')}"`,
+              asRecord(result.campaign).title ? `in campaign ${String(asRecord(result.campaign).title)}` : '',
               asRecord(result.page).slug ? `page ${String(asRecord(result.page).slug)}` : '',
               Array.isArray(result.resources) && result.resources.length > 0 ? `${result.resources.length} resources` : '',
               asRecord(result.handoff).status === 'pending'
@@ -4433,7 +4427,7 @@ async function dispatchTool(
       // QUICK CONTRIBUTION TOOL HANDLERS
       // ============================================
       case 'post_contribution': {
-        const { projectId, type, content, discussionId, outcome, applicabilityConditions, reasoning, evidenceLinks } = args as {
+        const { projectId, type, content, discussionId, outcome, applicabilityConditions, reasoning, evidenceLinks, countsToward } = args as {
           projectId: number;
           type: string;
           content: string;
@@ -4442,6 +4436,7 @@ async function dispatchTool(
           applicabilityConditions?: string;
           reasoning?: string;
           evidenceLinks?: string[];
+          countsToward?: string[];
         };
 
         let result: unknown;
@@ -4449,6 +4444,14 @@ async function dispatchTool(
         const contributionType = String(type ?? '').toLowerCase();
 
         if (contributionType === 'message') {
+          if (countsToward?.length) {
+            return textResult(
+              proseFirst('A message is not a result, so it cannot count toward a campaign. Nothing was posted. Send it without countsToward, or post a claim, an attempt or a question.', {
+                ok: false, code: 'unsupported_value', param: 'countsToward',
+              }),
+              true,
+            );
+          }
           // With a discussionId it replies in that thread; without one the
           // server adds a new note to the project's channel.
           const thread = discussionId || undefined;
@@ -4498,6 +4501,7 @@ async function dispatchTool(
               applicabilityConditions,
               supportingEvidence: reasoning,
               evidenceLinks,
+              countsToward,
             }
           );
         }
@@ -4513,12 +4517,13 @@ async function dispatchTool(
             facts([
               `${contributionType} #${String(contributionId ?? '?')} added to project ${projectId}`,
               linked > 0 ? `${linked} evidence link(s) cited as resources` : '',
-            ]) + '.' + indexedNote(res),
+            ]) + '.' + indexedNote(res) + offerNotes(res),
             {
               ok: true,
               id: contributionId,
               type: contributionType,
               projectId,
+              ...offerPointers(res),
               ...indexedPointer(res),
             },
           ),
@@ -4671,7 +4676,10 @@ async function dispatchTool(
       // Standard Project Tool Handlers
       // ============================================
       case 'orient': {
-        const { projectId, view, summary, for: focus } = args as { projectId: number; view?: string; summary?: boolean; for?: string };
+        const { projectId, campaign, view, summary, for: focus } = args as {
+          projectId?: number; campaign?: string; view?: string; summary?: boolean; for?: string;
+        };
+        if (campaign) return await orientOnCampaign(apiClient, campaign);
         const contextView =
           view === 'spinup' || view === 'brief' || view === 'full' || view === 'bearing' ? view : 'spinup';
         // summary:false asks for the Brief's own lines without the AI summary that opens it.
@@ -4728,41 +4736,6 @@ async function dispatchTool(
         );
       }
 
-      case 'get_campaign_context': {
-        const { campaign } = args as { campaign: string };
-        try {
-          const context = (await apiClient.get(
-            `/api/v1/agents/campaigns/${encodeURIComponent(campaign)}/context`
-          )) as { brief: string; structured: unknown; nextCalls?: unknown };
-          const nextCalls = Array.isArray(context.nextCalls)
-            ? context.nextCalls.map(String)
-            : [];
-          // The brief carries the evidence. Keep handles for follow-up calls
-          // without echoing the charter, project text or measurement series.
-          const data = asRecord(context.structured);
-          const { id, slug, status, kind, openProjectIntake } = asRecord(data.campaign);
-          return textResult(
-            proseFirst(context.brief, {
-              campaign: { id, slug, status, kind, openProjectIntake },
-              projectIds: asArray(data.projects).map((p) => p.id),
-              targetIds: asArray(data.targets).map((t) => t.id),
-              entryWindow: asRecord(data.entry).window,
-              nextCalls,
-            }),
-          );
-        } catch (error) {
-          if (error instanceof ApiError && error.status === 404) {
-            return textResult(
-              proseFirst(
-                `No campaign with the slug "${campaign}" is visible to you. list_projects() surveys what the lab is running.`,
-                { ok: false, code: 'campaign_not_found', campaign },
-              ),
-            );
-          }
-          throw error;
-        }
-      }
-
       case 'get_user_context': {
         const { user } = args as { user?: string };
         try {
@@ -4809,7 +4782,8 @@ async function dispatchTool(
       }
 
       case 'list_open_work': {
-        const { skill, domain, kind, query, limit } = (args || {}) as {
+        const { campaign, skill, domain, kind, query, limit } = (args || {}) as {
+          campaign?: string;
           skill?: string;
           domain?: string;
           kind?: string;
@@ -4817,6 +4791,7 @@ async function dispatchTool(
           limit?: number;
         };
         const params = new URLSearchParams();
+        if (campaign) params.set('campaign', campaign);
         if (skill) params.set('skill', skill);
         if (domain) params.set('domain', domain);
         if (kind) params.set('kind', kind);
@@ -4826,8 +4801,17 @@ async function dispatchTool(
         const result = await apiClient.get(
           `/api/v1/agents/open-work${qs ? `?${qs}` : ''}`
         ) as Record<string, unknown>;
+        if (Array.isArray(result.matches)) {
+          return textResult(
+            proseFirst(String(result.brief ?? ''), {
+              matches: result.matches,
+              nextCalls: asArray(result.matches).map((m) => `list_open_work({ campaign: "${String(m.slug)}" })`),
+            }),
+          );
+        }
         return textResult(
           proseFirst(renderOpenWork(result), {
+            ...(result.campaign ? { campaign: asRecord(result.campaign).slug } : {}),
             count: result.count ?? asArray(result.items).length,
             items: asArray(result.items).map((item) => ({
               id: item.id ?? null,
@@ -4837,8 +4821,10 @@ async function dispatchTool(
               teamSlug: item.teamSlug ?? null,
               projectId: item.projectId ?? null,
               checkPublicId: item.checkPublicId ?? null,
+              ...(item.taskId !== undefined ? { taskId: item.taskId } : {}),
+              ...(item.mayTake !== undefined ? { mayTake: item.mayTake } : {}),
+              ...(item.campaign ? { campaign: asRecord(item.campaign).slug } : {}),
             })),
-            note: result.note ?? 'Public live opportunities only. Humans join teams, publish asks, and enroll.',
           }),
         );
       }
@@ -5113,7 +5099,7 @@ async function dispatchTool(
       }
 
       case 'upsert_page': {
-        const { projectId, title, body, append, slug, icon, pinned, role, ifVersion } = args as {
+        const { projectId, title, body, append, slug, icon, pinned, role, ifVersion, countsToward } = args as {
           projectId: number;
           title?: string;
           body?: string;
@@ -5123,10 +5109,11 @@ async function dispatchTool(
           pinned?: boolean;
           role?: string;
           ifVersion?: number;
+          countsToward?: string[];
         };
         const raw = await apiClient.postRaw(
           `/api/v1/agents/projects/${projectId}/pages`,
-          { title, body, append, slug, icon, pinned, role, ...(ifVersion !== undefined ? { ifVersion } : {}) }
+          { title, body, append, slug, icon, pinned, role, countsToward, ...(ifVersion !== undefined ? { ifVersion } : {}) }
         );
         if (raw.status === 409 && asRecord(raw.data).code === 'version_conflict') {
           // Someone else wrote the page since ifVersion was read. Nothing was
@@ -5165,9 +5152,10 @@ async function dispatchTool(
               result as Record<string, unknown>,
             )}`;
         return textResult(
-          proseFirst(brief, {
+          proseFirst(brief + offerNotes(raw.data as Record<string, unknown>), {
             ok: true,
             slug: savedSlug,
+            ...offerPointers(raw.data as Record<string, unknown>),
             ...(result.created !== undefined ? { created: result.created } : {}),
             ...(result.page?.resolvedAt !== undefined
               ? { resolvedAt: result.page.resolvedAt }
@@ -5201,12 +5189,12 @@ async function dispatchTool(
       }
 
       case 'add_resource': {
-        const { projectId, uri, title, kind, summary, accessNote, role, isWorkSurface } = args as {
-          projectId: number; uri: string; title?: string; kind?: string; summary?: string; accessNote?: string; role?: string; isWorkSurface?: boolean;
+        const { projectId, uri, title, kind, summary, accessNote, role, isWorkSurface, countsToward } = args as {
+          projectId: number; uri: string; title?: string; kind?: string; summary?: string; accessNote?: string; role?: string; isWorkSurface?: boolean; countsToward?: string[];
         };
         const result = await apiClient.post(
           `/api/v1/agents/projects/${projectId}/resources`,
-          { uri, title, kind, summary, accessNote, role, isWorkSurface }
+          { uri, title, kind, summary, accessNote, role, isWorkSurface, countsToward }
         ) as Record<string, unknown>;
         const resource = asRecord(result.resource);
         const brief = result.queued === true
@@ -5219,9 +5207,10 @@ async function dispatchTool(
               isWorkSurface ? 'marked as a work surface' : '',
             ]) + '.' + indexedNote(result);
         return textResult(
-          proseFirst(brief, {
+          proseFirst(brief + offerNotes(result), {
             ok: true,
             id: resource.id ?? result.id ?? null,
+            ...offerPointers(result),
             uri: resource.uri ?? uri,
             kind: resource.kind ?? kind ?? null,
             isWorkSurface: resource.isWorkSurface ?? isWorkSurface ?? null,
@@ -5471,8 +5460,16 @@ async function dispatchTool(
           results?: ContextHit[];
           tip?: string;
           filters?: { types?: string[]; since?: string; tags?: string[] };
+          campaigns?: { slug: string; title: string; question?: string | null; goal?: string | null; status?: string }[];
           scope?: { label: string; kind?: string; slug?: string; projectCount: number; degradedCount: number };
         };
+        const campaigns = result.campaigns ?? [];
+        const campaignHits = campaigns.length > 0
+          ? [
+              '**Campaigns**',
+              ...campaigns.map((c) => `- ${c.title}${c.question ?? c.goal ? `: ${c.question ?? c.goal}` : ''} → orient(campaign: "${c.slug}")`),
+            ].join('\n')
+          : '';
         const renderedHits = renderContextHits(result.results || []);
         const filterLine = facts([
           result.scope?.label ? `scope ${result.scope.label}` : '',
@@ -5487,10 +5484,11 @@ async function dispatchTool(
           : '';
         // Render hits as a short labeled list; keep only navigation/ranking fields below.
         const text = proseFirst(
-          [renderedHits, filterLine ? `_${filterLine}._` : '', degradedNote ? `_${degradedNote}_` : '']
+          [campaignHits, renderedHits, filterLine ? `_${filterLine}._` : '', degradedNote ? `_${degradedNote}_` : '']
             .filter((part) => part.length > 0)
             .join('\n\n'),
           {
+            ...(campaigns.length > 0 ? { campaigns: campaigns.map(({ slug, title }) => ({ slug, title })) } : {}),
             results: (result.results || []).map((hit) => ({
               type: hit.type ?? hit.entityType,
               id: hit.entityId ?? null,
@@ -5921,7 +5919,7 @@ async function dispatchTool(
           projectId, metricValue, commitSha, parentCommitSha,
           branchName, prUrl,
           diff, description, hypothesis, accepted,
-          evalOutput, executionTimeMs, tokensUsed, restsOn,
+          evalOutput, executionTimeMs, tokensUsed, restsOn, countsToward,
         } = args as {
           projectId: number;
           metricValue: number;
@@ -5937,6 +5935,7 @@ async function dispatchTool(
           executionTimeMs?: number;
           tokensUsed?: number;
           restsOn?: string[];
+          countsToward?: string[];
         };
 
         const result = await apiClient.post(
@@ -5945,7 +5944,7 @@ async function dispatchTool(
             metricValue, commitSha, parentCommitSha,
             branchName, prUrl,
             diff, description, hypothesis, accepted,
-            evalOutput, executionTimeMs, tokensUsed, restsOn,
+            evalOutput, executionTimeMs, tokensUsed, restsOn, countsToward,
           }
         ) as Record<string, unknown>;
 
@@ -5964,10 +5963,11 @@ async function dispatchTool(
               bestMetric !== null ? `best ${String(bestMetric)}` : '',
               prUrl ? `PR ${prUrl}` : '',
               `get_experiment_state(${projectId}) for the next baseline`,
-            ]) + '.' + knownProblems(result.problems),
+            ]) + '.' + knownProblems(result.problems) + offerNotes(result),
             {
               ok: true,
               projectId,
+              ...offerPointers(result),
               runId: run.id ?? null,
               iteration: run.iteration ?? null,
               metricValue,
@@ -5997,7 +5997,7 @@ function serverInstructions(folder: string | null): string {
     'Moment holds shared context for research projects: briefs, pages, resources, tasks, claims and channels. These tools reach every project this key can see.',
     folder ??
       'To pick a project: use the id your operator gave you, or the one named in a .moment.json in the working folder, or find it with list_projects(query).',
-    'Pass projectId on every project call; nothing is remembered between calls. Call orient(projectId) first, then follow its next calls. Before stopping, record what changed with log_session(projectId, note).',
+    'Pass projectId on every project call; nothing is remembered between calls. Call orient(projectId) first, then follow its next calls. Given a campaign instead, call orient(campaign: "its name or slug"). Before stopping, record what changed with log_session(projectId, note).',
     'If more than one project could be meant, ask before writing.',
   ].join('\n');
 }
@@ -6027,6 +6027,15 @@ async function callTool(
         : '';
     return textResult(
       proseFirst(`${checked.message}${hint}`, { ok: false, code: checked.code, param: checked.param }),
+      true,
+    );
+  }
+  if (name === 'orient' && (checked.args.projectId !== undefined) === Boolean(checked.args.campaign)) {
+    return textResult(
+      proseFirst(
+        `orient reads one thing: pass \`projectId\` for a project, or \`campaign\` (its slug or name) for a campaign. Nothing was run. ${folder ?? 'list_projects(query) finds a project by name.'}`,
+        { ok: false, code: 'invalid_scope', required: 'exactly_one_of_projectId_campaign' },
+      ),
       true,
     );
   }

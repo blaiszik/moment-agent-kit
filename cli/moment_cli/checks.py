@@ -15,6 +15,7 @@ from rich.markup import escape
 
 from moment_cli import check_runner
 from moment_cli.display import console, print_json
+from moment_cli.scout import render_open_work
 
 check_app = typer.Typer(help="Checks: a result pinned so that anyone can re-run it and Moment can judge it.", no_args_is_help=True)
 
@@ -233,14 +234,24 @@ def work(
     project: Optional[str] = typer.Option(None, "--project", "-p", help="Run this project's checks. Default: the project this repository is bound to."),
     max_runs: Optional[int] = typer.Option(None, "--max", min=1, help="Stop after this many. Default: 1, or no limit with --loop."),
     loop: bool = typer.Option(False, "--loop", help="Keep going until nothing is left for you to run."),
+    campaign: Optional[str] = typer.Option(None, "--campaign", help="List this campaign's open tasks instead (slug or name), and which you may take. Runs nothing."),
 ) -> None:
-    """Run other people's checks: the next one your run would settle, isolated in Docker.
+    """Run other people's checks, isolated in Docker; with --campaign, list a campaign's open tasks.
 
     Takes checks only from the one project you name or this repository is bound
     to. Skips results your own operator produced and checks it already ran.
     """
     cli = _cli()
     try:
+        if campaign:
+            if project or max_runs or loop:
+                raise typer.BadParameter("--campaign lists tasks; --project, --max and --loop are for running checks.")
+            result = cli._get_client().list_open_work(campaign=campaign)
+            if _json():
+                print_json(result)
+            else:
+                render_open_work(result)
+            return
         check_runner.require_docker()
         project_id = cli._resolve_cli_config(project=project, require_api_key=False).project_id
         if project_id is None:

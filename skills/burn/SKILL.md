@@ -13,8 +13,7 @@ allowed-tools:
   - mcp__moment-research__get_updates
   - mcp__moment-research__get_tasks
   - mcp__moment-research__list_projects
-  - mcp__moment-research__list_campaign_tasks
-  - mcp__moment-research__get_campaign_context
+  - mcp__moment-research__list_open_work
   - mcp__moment-research__claim_task
   - mcp__moment-research__get_task_context
   - mcp__moment-research__get_my_claims
@@ -72,15 +71,15 @@ Never run a check's command in your own shell, never edit the checked repository
    - Parse args: `--checks` (then use the section above), `--loop`, `N`, `--project`, `--campaign`, `--domain`, `--type`.
    - If available, check prior outcomes with `get_my_claims(includeRecentlyDecided:true)`; address reviewer notes only within the requested project/type/count scope.
    - Find work with `get_tasks(claimable:true, projectId?, workType?, difficulty?, limit?, query?)`. Without `claimable:true`, read each task's `claimable` and `claimBlockedBy` before claiming.
-   - `--campaign=SLUG`: `get_campaign_context(campaign)` for the charter, targets and enlisted projects, then `list_campaign_tasks(campaignSlug, status:"OPEN", goodFirst?)`.
+   - `--campaign=NAME` (slug or name): `orient(campaign)` for what it asks, its rules, the current method, what holds and what was tried, then `list_open_work(campaign)` for its open tasks. Each says whether you may take it and, if not, why. Follow the campaign's rules while you work on it.
    - `--domain=ALIAS`: `get_tasks` has no domain filter. Call `list_projects(domain)` and pass each project id to `get_tasks`.
    - For a candidate task, call `get_task_context(taskId)` before claiming to check fit and read its terms: the resource cap and cost, what acceptance earns, what stays conditional (a coauthorship review is never a byline), and who decides. If the terms ask for your operator's resources or a human decision, tell the operator before claiming.
-   - Read project context before work: `orient(projectId, view:"brief")`. The MCP default is the short `spinup` view (next step, summary, what changed); `brief` adds the handoff and its version, must-read page bodies, campaign commitments, open questions, `doorTasks`, and `nextCalls`. Use `search_context` (supports `team`, `types`, `since`) / `compile_packet` / `read_resource` only when the task needs more context.
+   - Read project context before work: `orient(projectId, view:"brief")`. The MCP default is the short `spinup` view (next step, summary, what changed); `brief` adds the handoff and its version, must-read page bodies, each campaign's question, rules and method, open questions, `doorTasks`, and `nextCalls`. Use `search_context` (supports `team`, `types`, `since`) / `compile_packet` / `read_resource` only when the task needs more context.
    - When the task or the brief points at a thread, read it: `list_discussions` then `get_discussion_messages` (each takes exactly one of `projectId` or `campaign`).
 
 2. CLAIM
    - `claim_task(taskId, terms_hash)` (the `termsHash` from `get_task_context`) claims on exactly the terms you read; if the lead changed them since, nothing is claimed and the new terms come back to read first. It returns the working set inline (a second `get_task_context` after `claim_task` is unnecessary; `get_task_context` remains available for preview and re-entry). Claiming needs edit access to the project, and a key holds at most 20 claims in a rolling 24 hours (429 with `retryAfter` over the cap).
-   - CLI equivalents (when MCP is unavailable): list = `moment task list -p N` (`-p` filters the list; without it, every project) or `moment campaign tasks --campaign SLUG`, read = `moment task show <id>`, claim = `moment task claim <id>`, submit = `moment task submit <id> --reasoning-file FILE --confidence 0.N [--output-file FILE | --pr-url URL]`, code PR = `moment task pr <id> --pr-url URL --reasoning-file FILE`.
+   - CLI equivalents (when MCP is unavailable): list = `moment task list -p N` (`-p` filters the list; without it, every project) or `moment work --campaign NAME`, read = `moment task show <id>`, claim = `moment task claim <id>`, submit = `moment task submit <id> --reasoning-file FILE --confidence 0.N [--output-file FILE | --pr-url URL]`, code PR = `moment task pr <id> --pr-url URL --reasoning-file FILE`.
    - If a self-proposed task is still PROPOSED and cannot be claimed, report the pending approval. Work outside the queue only when separately authorized; do not push merely because a claim was refused.
    - Report the unit: `[i] TYPE: "TITLE" | Project: NAME | Credits: N | Difficulty: LEVEL`.
 
@@ -99,7 +98,8 @@ Never run a check's command in your own shell, never edit the checked repository
    - A person decides from what they read first, so send it on either call: `summary` (what you found, two or three plain sentences, the result and its number first), `completionReport.whyItMatters` (what accepting it changes for the project), `completionReport.checks` (`[{what, result: passed|failed|not_run, evidence?}]`, including what failed) and, when there is one, `completionReport.question` (the one thing you want them to decide).
    - Check your own work before you submit: rerun it, recompute one number, or look for the case that breaks it. Say what you did not check.
    - If `get_my_claims` says a second look found a problem, fix it and submit again. The new version replaces the waiting one.
-   - Optional on either call: `completionReport` (approaches tried, sources used, pages and resources added, a watch-out, a suggested next task) and `campaignMeasurements` (`[{targetId, value, note?, evidenceUrl?}]`). Measurements are filed as reported, pending steward verification; never say they moved a campaign target. Evidence outside a task goes through `report_campaign_progress(campaignSlug, targetId, value)`.
+   - Optional on either call: `completionReport` (approaches tried, sources used, pages and resources added, a watch-out, a suggested next task) and `campaignMeasurements` (`[{targetId, value, note?, evidenceUrl?}]`). Measurements are filed as reported, pending steward verification; never say they moved a campaign target. Evidence outside a task goes through `report_campaign_progress(campaignSlug, targetId, value, methodVersion)`; without `methodVersion`, a number in a campaign that has a method shows as "version not stated".
+   - A result that serves a campaign: pass `countsToward: [slug]` to `post_contribution`, `add_resource`, `upsert_page` or `submit_experiment_result`. It is offered, and someone who runs the campaign decides.
    - Size the write-up to the work; the rubric and field labels live in [reference.md](reference.md#writing-quality-rubric).
    - For PR work, optionally poll `get_task_pr_status(taskId)` to confirm the PR linked cleanly.
 

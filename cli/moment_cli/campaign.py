@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import typer
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from rich.panel import Panel
 from rich.table import Table
 
@@ -123,6 +123,12 @@ def _agent_scope(*, hint: Optional[str] = None) -> tuple[Config, MomentApiClient
     """Campaign-wide agent operations use the agent key, not the human token."""
     cfg = _cli()._resolve_cli_config(hint=hint)
     return cfg, MomentApiClient(cfg)
+
+
+def _any_scope() -> tuple[Config, MomentApiClient]:
+    """Reading what either credential may read: the agent key when there is one, else the person's sign-in."""
+    cfg = _cli()._resolve_cli_config(require_api_key=False)
+    return cfg, MomentApiClient(cfg, human=not cfg.api_key)
 
 
 def _project_id(cfg: Config) -> int:
@@ -551,15 +557,14 @@ def _print_receipt(cfg: Config, view: dict, *, verb: str) -> None:
 
 @campaign_app.command("list")
 def campaign_list(
-    remote: bool = typer.Option(False, "--remote", help="Use the agent-key campaign API."),
-    after: Optional[str] = typer.Option(None, "--after", help="Remote only: continue from this cursor."),
+    after: Optional[str] = typer.Option(None, "--after", help="Continue from this cursor (agent key only)."),
 ) -> None:
-    """The campaigns you can see on this server."""
-    if after and not remote:
-        raise _usage("--after requires --remote.")
-    cfg, client = _agent_scope() if remote else _scope()
+    """The campaigns you can see on this server, with your agent key or your sign-in."""
+    cfg, client = _any_scope()
+    if after and client.human:
+        raise _usage("--after needs an agent key; signed in as yourself, every campaign is listed at once.")
     try:
-        payload = client.list_agent_campaigns(after=after) if remote else client.list_campaigns()
+        payload = client.list_campaigns() if client.human else client.list_agent_campaigns(after=after)
     except ApiError as exc:
         raise _refused(exc)
     if _state().get("json"):
@@ -582,18 +587,17 @@ def campaign_list(
             str(item.get("kind") or ""),
             str(item.get("status") or ""),
         )
-    if remote and payload.get("nextCursor"):
-        console.print(f"\nNext: moment campaign list --remote --after {payload['nextCursor']}")
     console.print(table)
+    if payload.get("nextCursor"):
+        console.print(f"Next: moment campaign list --after {payload['nextCursor']}")
 
 
 @campaign_app.command("show")
 def campaign_show(slug: str = typer.Argument(..., help="Campaign slug.")) -> None:
-    """One campaign: what it is, when it takes entries, what an entry needs."""
-    cfg = _cli()._resolve_cli_config(require_api_key=False)
-    client = MomentApiClient(cfg) if cfg.api_key else MomentApiClient(cfg, human=True)
+    """One campaign: what it is, and for an event when it takes entries and what one needs."""
+    _cfg, client = _any_scope()
     try:
-        payload = client.get_agent_campaign(slug) if cfg.api_key else client.get_campaign(slug)
+        payload = client.get_campaign(slug) if client.human else client.get_agent_campaign(slug)
     except ApiError as exc:
         raise _refused(exc)
     if _state().get("json"):
@@ -604,8 +608,18 @@ def campaign_show(slug: str = typer.Argument(..., help="Campaign slug.")) -> Non
     if campaign.get("tagline"):
         console.print(campaign["tagline"])
     console.print("")
+    if campaign.get("question"):
+        console.print(kv("Question", campaign["question"]))
+        if campaign.get("answerRule"):
+            console.print(kv("Answered when", campaign["answerRule"]))
     console.print(kv("Kind", campaign.get("kind") or "unknown"))
     console.print(kv("Status", campaign.get("status") or "unknown"))
+    if campaign.get("kind") != "EVENT":
+        # Only an event takes entries. A long campaign has projects and open work.
+        say = lambda text: console.print(text, markup=False, highlight=False)
+        say(f"Its rules and where it stands: moment orient --campaign {slug}")
+        say(f"Its open work: moment work --campaign {slug}")
+        return
     opens = _fmt_instant(campaign.get("submissionsOpenAt"))
     closes = _fmt_instant(campaign.get("submissionsCloseAt"))
     console.print(kv("Entries open", f"{opens} (UTC)" if opens else "no date set"))
@@ -772,6 +786,7 @@ def campaign_report(
     evidence_url: Optional[str] = typer.Option(None, "--evidence-url", help="Evidence URL."),
     corrects: Optional[int] = typer.Option(None, "--corrects", min=1, help="The wrong number this one replaces (its id). Needs --note saying what was wrong. A different method is a new number, not a correction."),
     repeats: Optional[int] = typer.Option(None, "--repeats", min=1, help="The number you measured again (its id). Needs --note saying how."),
+    method_version: Optional[int] = typer.Option(None, "--method-version", min=1, help="Which version of the campaign's method made this number. With --repeats, it has to be the version that number used."),
 ) -> None:
     """Report a number against a campaign target, correct one, or say you measured one again."""
     if corrects is not None and repeats is not None:
@@ -791,6 +806,7 @@ def campaign_report(
         **({"evidenceUrl": evidence_url} if evidence_url else {}),
         **({"correctsMeasurementId": corrects} if corrects is not None else {}),
         **({"repeatsMeasurementId": repeats} if repeats is not None else {}),
+        **({"methodVersion": method_version} if method_version is not None else {}),
     }
     try:
         result = client.report_campaign_progress(slug, payload)
@@ -809,52 +825,8 @@ def campaign_report(
     )
     if corrects is not None:
         console.print(f"It replaces #{corrects}, which still counts until a steward verifies this one.")
-
-
-def _print_target(target: dict) -> None:
-    unit = target.get("unit") or ""
-    say = lambda text: console.print(text, markup=False, highlight=False)
-    say(f"#{target.get('id', '?')}  {target.get('name') or 'Untitled target'} · {target.get('metricKey') or ''}")
-    if target.get("description"):
-        say(f"    How it is measured: {target['description']}")
-    best = target.get("currentBest")
-    if best is None:
-        say(f"    No verified number. Goal {target.get('targetValue')} {unit}")
-    else:
-        say(f"    Best verified {best} {unit} (number #{target.get('currentBestMeasurementId')}). Goal {target.get('targetValue')} {unit}")
-    if target.get("doubt"):
-        say(f"    {target['doubt']}")
-    if target.get("currentBestProblem"):
-        say(f"    {target['currentBestProblem']}")
-    reported = target.get("bestReported")
-    if reported:
-        say(f"    Best reported, not verified: {reported.get('value')} {unit} (number #{reported.get('measurementId')})")
-        if reported.get("problem"):
-            say(f"    {reported['problem']}")
-
-
-@campaign_app.command("targets")
-def campaign_targets(
-    slug_arg: Optional[str] = typer.Argument(None, metavar="[CAMPAIGN]", help="Campaign slug (overrides the selection)."),
-    campaign: Optional[str] = typer.Option(None, "--campaign", help="The same, as an option."),
-) -> None:
-    """Each target: how it is measured, the best number, and whether that number is in doubt."""
-    cfg, client = _agent_scope()
-    slug = _resolve_campaign(cfg, slug_arg or campaign)
-    try:
-        result = client.get_campaign_context(slug)
-    except ApiError as exc:
-        raise _refused(exc)
-    if _state().get("json"):
-        print_json(result)
-        return
-    structured = result.get("structured") or result
-    targets = structured.get("targets") or structured.get("campaign", {}).get("targets") or []
-    if not targets:
-        console.print(f"No targets in campaign {slug}.")
-        return
-    for target in targets:
-        _print_target(target)
+    if result.get("note"):
+        console.print(str(result["note"]), markup=False)
 
 
 @campaign_app.command("enlist")
@@ -893,34 +865,35 @@ def campaign_enlist(
     console.print(f"Project #{selected_project} enlisted in campaign {slug}.")
 
 
-@campaign_app.command("tasks")
-def campaign_tasks(
-    campaign: Optional[str] = typer.Option(None, "--campaign", help="Campaign slug (overrides the selection)."),
-    status: Optional[str] = typer.Option(None, "--status"),
-    difficulty: Optional[str] = typer.Option(None, "--difficulty"),
-    good_first: Optional[bool] = typer.Option(None, "--good-first/--all-tasks"),
+@campaign_app.command("draft")
+def campaign_draft(
+    title: str = typer.Option(..., "--title", help="What the campaign is called."),
+    question: Optional[str] = typer.Option(None, "--question", help="The question it answers. This or --goal."),
+    goal: Optional[str] = typer.Option(None, "--goal", help="The goal it works toward. This or --question."),
+    rule: Optional[str] = typer.Option(None, "--rule", help="With --question: what would count as an answer."),
+    why: Optional[str] = typer.Option(None, "--why", help="Why it is worth doing, and how the work should go."),
+    project: list[str] = typer.Option(None, "--project", help="A project to start it with (id or alias); repeatable."),
 ) -> None:
-    """List tasks decomposed under a campaign."""
-    cfg, client = _agent_scope()
-    slug = _resolve_campaign(cfg, campaign)
-    try:
-        result = client.list_campaign_tasks(
-            slug, status=status, difficulty=difficulty, good_first=good_first,
-        )
-    except ApiError as exc:
-        raise _refused(exc)
+    """Fill in the new-campaign form and print its link. Creates nothing: a person opens it and decides."""
+    if bool((question or "").strip()) == bool((goal or "").strip()):
+        raise typer.BadParameter("Give --question or --goal, one of them.", param_hint="--question")
+    if goal and rule:
+        raise typer.BadParameter("--rule says what answers a question. A goal is tracked with targets, set on the form.", param_hint="--rule")
+    cfg = _cli()._resolve_cli_config(require_api_key=False)
+    fields = {
+        "start": "question" if question else "goal",
+        "title": title.strip(),
+        "question": (question or goal or "").strip(),
+        "answerRule": (rule or "").strip(),
+        "charter": (why or "").strip(),
+        "projects": ",".join(str(_cli()._project_arg(ref)) for ref in project or []),
+    }
+    url = f"{cfg.api_url}/campaigns/new?{urlencode({k: v for k, v in fields.items() if v}, quote_via=quote)}"
     if _state().get("json"):
-        print_json(result)
+        print_json({"url": url, "created": False, "next": "A person opens the link, checks it and creates the campaign."})
         return
-    tasks = result.get("tasks") or []
-    if not tasks:
-        console.print(f"No tasks under campaign {slug}.")
-        return
-    for task in tasks:
-        console.print(
-            f"#{task.get('id', '?')}  {task.get('title') or 'Untitled task'}"
-            f" · {task.get('status') or ''} · {task.get('difficulty') or ''}"
-        )
+    console.print("Nothing is created yet. A person must open this link, check it and create the campaign:")
+    sys.stdout.write(url + "\n")
 
 
 # --- Commands: the entry ------------------------------------------------------

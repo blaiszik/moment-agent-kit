@@ -276,8 +276,9 @@ class MomentApiClient:
     def get_agent_campaign(self, slug: str) -> dict:
         return self.get(f"/api/v1/agents/campaigns/{quote(slug, safe='')}")
 
-    def get_campaign_context(self, slug: str) -> dict:
-        return self.get(f"/api/v1/agents/campaigns/{quote(slug, safe='')}/context")
+    def orient_campaign(self, name: str) -> dict:
+        """A campaign by slug or name; several matches come back as `matches`."""
+        return self.get(f"/api/v1/agents/campaigns/{quote(name, safe='')}/context")
 
     def report_campaign_progress(self, slug: str, payload: dict) -> dict:
         return self.post(
@@ -290,24 +291,6 @@ class MomentApiClient:
             f"/api/v1/agents/campaigns/{quote(slug, safe='')}/projects",
             payload,
         )
-
-    def list_campaign_tasks(
-        self,
-        slug: str,
-        *,
-        status: Optional[str] = None,
-        difficulty: Optional[str] = None,
-        good_first: Optional[bool] = None,
-    ) -> dict:
-        params: dict[str, str] = {}
-        if status:
-            params["status"] = status
-        if difficulty:
-            params["difficulty"] = difficulty
-        if good_first is not None:
-            params["goodFirst"] = str(good_first).lower()
-        query = f"?{urlencode(params)}" if params else ""
-        return self.get(f"/api/v1/agents/campaigns/{quote(slug, safe='')}/tasks{query}")
 
     # --- One person's campaign submission ---
 
@@ -857,14 +840,17 @@ class MomentApiClient:
     def list_open_work(
         self,
         *,
+        campaign: Optional[str] = None,
         skill: Optional[str] = None,
         domain: Optional[str] = None,
         kind: Optional[str] = None,
         q: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> dict:
-        """Scout live public asks, roles, tasks, and executable checks."""
+        """One campaign's open tasks, or live public asks, roles, tasks and checks."""
         params: list[tuple[str, str]] = []
+        if campaign:
+            params.append(("campaign", campaign))
         if skill:
             params.append(("skill", skill))
         if domain:

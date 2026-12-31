@@ -333,7 +333,7 @@ def test_usage_errors_are_json_under_json(tmp_path, monkeypatch):
         (["--json", "project", "read-resource"], "Missing argument"),
         (["--json", "nosuch"], "No such command"),
         (["--json", "--bogus", "orient"], "No such option"),
-        (["--json", "campaign", "targets"], "No campaign selected"),
+        (["--json", "campaign", "report", "--target-id", "3", "--value", "1"], "No campaign selected"),
     ):
         result = runner.invoke(app, args)
         assert result.exit_code == 2, args
